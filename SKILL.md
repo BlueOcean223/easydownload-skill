@@ -73,6 +73,7 @@ easydl inspect '<完整分享文本或URL>' --json
 - `choices.images[].index`（作为 `--images` 的值）
 - `requirements.login`：为 true 时先处理登录，别直接下载后再失败
 - `requirements.ffmpeg`：为 true 时确认 ffmpeg 可用
+- `warnings`（可选）：如 B站存在更高画质但当前会话不可用时会在此提示，告知用户可扫码登录或使用大会员账号获取更高画质
 
 Inspect 不包含下载直链或 secret。
 
@@ -85,7 +86,7 @@ easydl download '<完整输入>' --json-progress
 常用 selector：
 
 ```bash
-# 清晰度，取 inspect 里的 id；默认 best
+# 清晰度，取 inspect 里的 id，或 B站常见别名（如 1080p / 720p / 480p / 4k / 1080p+ / 1080p60）；默认 best
 easydl download '<链接>' --quality 1080p --json-progress
 easydl download '<B站链接>' --quality 80 --json-progress
 
@@ -385,8 +386,10 @@ EASYDL_CONFIG_DIR > XDG_CONFIG_HOME/easydl > ~/.config/easydl
 高频具体 code：
 
 - `auth.required`：缺少本地 credential
+- `auth.cookies_invalid`：`--cookies` 指定的文件内容不是合法的单行 raw Cookie Header 或 Netscape cookies.txt
 - `auth.scope_violation`：authRef origin 不允许
 - `platform.drm_unsupported`：DRM，直接说明不支持绕过
+- `platform.risk_control`：平台触发风控（如 B站 HTTP 412 / `-412` / `-352`），可引导 B站扫码登录或提供浏览器导出的 cookies 文件
 - `platform.no_streams`：内容可能已删除、受限或仅 App 可看；抖音可考虑浏览器辅助 fallback
 - `selection.quality_not_found` / `selection.part_out_of_range` / `selection.image_out_of_range`
 - `ffmpeg.not_found` / `ffmpeg.failed`

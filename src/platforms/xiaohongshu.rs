@@ -588,6 +588,7 @@ impl XiaohongshuMedia {
                 login: false,
                 ffmpeg: false,
             },
+            warnings: Vec::new(),
         }
     }
 

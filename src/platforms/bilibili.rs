@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use futures_util::StreamExt;
 use regex::Regex;
-use reqwest::{Response, header::LOCATION, redirect::Policy};
+use reqwest::{Response, StatusCode, header::LOCATION, redirect::Policy};
 use serde_json::{Map, Value, json};
 use time::{Duration as TimeDuration, OffsetDateTime};
+use tokio::sync::Mutex;
 use url::Url;
 
 use crate::{
@@ -21,8 +22,10 @@ use crate::{
     platforms::{PlanSelection, ResolveOptions},
 };
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 const REFERER: &str = "https://www.bilibili.com/";
+const ORIGIN: &str = "https://www.bilibili.com";
+const ACCEPT_LANGUAGE: &str = "zh-CN,zh;q=0.9,en;q=0.8";
 const DEFAULT_API_BASE: &str = "https://api.bilibili.com/";
 const DEFAULT_MALL_BASE: &str = "https://mall.bilibili.com/";
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -32,12 +35,19 @@ pub fn matches(input: &str) -> bool {
     host_regex().is_match(input) || parse_bare_identifier(input.trim()).is_some()
 }
 
+#[derive(Debug, Default)]
+struct EphemeralBuvidState {
+    attempted: bool,
+    cookie: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BilibiliResolver {
     client: reqwest::Client,
     redirect_client: reqwest::Client,
     endpoints: Endpoints,
     credentials: CredentialStore,
+    ephemeral_buvid: Arc<Mutex<EphemeralBuvidState>>,
     extra_bilibili_hosts: Vec<String>,
     extra_short_hosts: Vec<String>,
 }
@@ -99,6 +109,7 @@ impl BilibiliResolver {
             redirect_client: build_client(&options, Policy::none())?,
             endpoints,
             credentials,
+            ephemeral_buvid: Arc::new(Mutex::new(EphemeralBuvidState::default())),
             extra_bilibili_hosts,
             extra_short_hosts,
         })
@@ -310,7 +321,7 @@ impl BilibiliResolver {
             .fetch_part_streams(BiliSourceKind::Video, &parts[current_index])
             .await?;
         let mut cached_streams = BTreeMap::new();
-        cached_streams.insert(current_index, streams.clone());
+        cached_streams.insert(current_index, streams);
         Ok(BilibiliMedia {
             resolver: self.clone(),
             id: if bvid.is_empty() {
@@ -1047,10 +1058,14 @@ impl BilibiliResolver {
         &self,
         kind: BiliSourceKind,
         part: &BiliPart,
-    ) -> Result<Vec<BiliStream>> {
+    ) -> Result<BiliPartStreams> {
         let mut url = match kind {
             BiliSourceKind::Video => {
                 let mut url = self.api_url("x/player/playurl")?;
+                let is_logged_in = cookie_has_name(
+                    self.effective_cookie_for(&url).await?.as_deref(),
+                    "SESSDATA",
+                );
                 if let Some(bvid) = part.bvid.as_deref() {
                     url.query_pairs_mut().append_pair("bvid", bvid);
                 } else if let Some(aid) = part.aid {
@@ -1061,6 +1076,9 @@ impl BilibiliResolver {
                     .append_pair("fnval", "4048")
                     .append_pair("fnver", "0")
                     .append_pair("fourk", "1");
+                if !is_logged_in {
+                    url.query_pairs_mut().append_pair("try_look", "1");
+                }
                 url
             }
             BiliSourceKind::Bangumi => {
@@ -1100,6 +1118,10 @@ impl BilibiliResolver {
             }
         };
         url.set_fragment(None);
+        let authenticated = cookie_has_name(
+            self.effective_cookie_for(&url).await?.as_deref(),
+            "SESSDATA",
+        );
         let payload = self.get_json(url).await?;
         if api_code(&payload) != 0 {
             return Err(api_response_error(&payload, "bilibili playurl"));
@@ -1130,7 +1152,12 @@ impl BilibiliResolver {
                 false,
             ));
         }
-        Ok(streams)
+        let higher_unavailable_qualities = higher_unavailable_qualities(data, &streams);
+        Ok(BiliPartStreams {
+            streams,
+            higher_unavailable_qualities,
+            authenticated,
+        })
     }
 
     async fn fetch_api_data(&self, url: Url) -> Result<Item> {
@@ -1157,34 +1184,87 @@ impl BilibiliResolver {
     }
 
     async fn get_json(&self, url: Url) -> Result<Value> {
-        let response = self
+        let first_cookie = self.effective_cookie_for(&url).await?;
+        let mut response = self
             .client
             .get(url.clone())
-            .headers(self.api_headers(&url).await?)
+            .headers(page_headers(first_cookie.as_deref()))
             .send()
             .await
             .map_err(|error| AppError::http_request(&error))?;
+        let mut retried_with_buvid = false;
+        if response.status() == StatusCode::PRECONDITION_FAILED
+            && !cookie_has_name(first_cookie.as_deref(), "buvid3")
+            && self.ensure_ephemeral_buvid().await.is_some()
+        {
+            retried_with_buvid = true;
+            let retry_cookie = self.effective_cookie_for(&url).await?;
+            response = self
+                .client
+                .get(url.clone())
+                .headers(page_headers(retry_cookie.as_deref()))
+                .send()
+                .await
+                .map_err(|error| AppError::http_request(&error))?;
+        }
+        if response.status() == StatusCode::PRECONDITION_FAILED {
+            return Err(risk_control_http_error(response.status()));
+        }
         if !response.status().is_success() {
             return Err(AppError::http_status(response.status()));
         }
         let text = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
-        serde_json::from_str(&text).map_err(|error| {
-            AppError::new(
-                "platform.invalid_response",
-                format!("invalid bilibili JSON response: {error}"),
-                false,
-            )
-        })
+        let payload = parse_bilibili_json(&text)?;
+        if !retried_with_buvid
+            && matches!(api_code(&payload), -412 | -352)
+            && !cookie_has_name(first_cookie.as_deref(), "buvid3")
+            && self.ensure_ephemeral_buvid().await.is_some()
+        {
+            let retry_cookie = self.effective_cookie_for(&url).await?;
+            let retry_response = self
+                .client
+                .get(url)
+                .headers(page_headers(retry_cookie.as_deref()))
+                .send()
+                .await
+                .map_err(|error| AppError::http_request(&error))?;
+            if retry_response.status() == StatusCode::PRECONDITION_FAILED {
+                return Err(risk_control_http_error(retry_response.status()));
+            }
+            if !retry_response.status().is_success() {
+                return Err(AppError::http_status(retry_response.status()));
+            }
+            let retry_text = read_limited_text(retry_response, MAX_RESPONSE_BYTES).await?;
+            return parse_bilibili_json(&retry_text);
+        }
+        Ok(payload)
     }
 
     async fn get_text(&self, url: Url) -> Result<String> {
-        let response = self
+        let first_cookie = self.effective_cookie_for(&url).await?;
+        let mut response = self
             .client
             .get(url.clone())
-            .headers(self.api_headers(&url).await?)
+            .headers(page_headers(first_cookie.as_deref()))
             .send()
             .await
             .map_err(|error| AppError::http_request(&error))?;
+        if response.status() == StatusCode::PRECONDITION_FAILED
+            && !cookie_has_name(first_cookie.as_deref(), "buvid3")
+            && self.ensure_ephemeral_buvid().await.is_some()
+        {
+            let retry_cookie = self.effective_cookie_for(&url).await?;
+            response = self
+                .client
+                .get(url)
+                .headers(page_headers(retry_cookie.as_deref()))
+                .send()
+                .await
+                .map_err(|error| AppError::http_request(&error))?;
+        }
+        if response.status() == StatusCode::PRECONDITION_FAILED {
+            return Err(risk_control_http_error(response.status()));
+        }
         if !response.status().is_success() {
             return Err(AppError::http_status(response.status()));
         }
@@ -1201,22 +1281,72 @@ impl BilibiliResolver {
             .send()
             .await
             .map_err(|error| AppError::http_request(&error))?;
+        if response.status() == StatusCode::PRECONDITION_FAILED {
+            return Err(risk_control_http_error(response.status()));
+        }
         if !response.status().is_success() {
             return Err(AppError::http_status(response.status()));
         }
         let text = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
-        serde_json::from_str(&text).map_err(|error| {
-            AppError::new(
-                "platform.invalid_response",
-                format!("invalid bilibili JSON response: {error}"),
-                false,
-            )
-        })
+        parse_bilibili_json(&text)
     }
 
     async fn api_headers(&self, url: &Url) -> Result<reqwest::header::HeaderMap> {
-        let cookie = self.credentials.cookie_header_for(url).await?;
+        let cookie = self.effective_cookie_for(url).await?;
         Ok(page_headers(cookie.as_deref()))
+    }
+
+    async fn effective_cookie_for(&self, url: &Url) -> Result<Option<String>> {
+        let configured = self.credentials.cookie_header_for(url).await?;
+        let ephemeral = {
+            let guard = self.ephemeral_buvid.lock().await;
+            guard.cookie.clone()
+        };
+        Ok(merge_cookie_headers(
+            configured.as_deref(),
+            ephemeral.as_deref(),
+        ))
+    }
+
+    async fn ensure_ephemeral_buvid(&self) -> Option<String> {
+        let mut guard = self.ephemeral_buvid.lock().await;
+        if guard.attempted {
+            return guard.cookie.clone();
+        }
+        guard.attempted = true;
+        let cookie = self.fetch_ephemeral_buvid().await.ok().flatten();
+        guard.cookie = cookie.clone();
+        cookie
+    }
+
+    async fn fetch_ephemeral_buvid(&self) -> Result<Option<String>> {
+        let url = self.api_url("x/frontend/finger/spi")?;
+        let response = self
+            .client
+            .get(url)
+            .headers(page_headers(None))
+            .send()
+            .await
+            .map_err(|error| AppError::http_request(&error))?;
+        if !response.status().is_success() {
+            return Ok(None);
+        }
+        let text = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
+        let payload = parse_bilibili_json(&text)?;
+        if api_code(&payload) != 0 {
+            return Ok(None);
+        }
+        let Some(data) = payload.get("data").and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let mut pairs = Vec::new();
+        if let Some(b_3) = string_value(data.get("b_3")) {
+            pairs.push(format!("buvid3={b_3}"));
+        }
+        if let Some(b_4) = string_value(data.get("b_4")) {
+            pairs.push(format!("buvid4={b_4}"));
+        }
+        Ok((!pairs.is_empty()).then(|| pairs.join("; ")))
     }
 
     fn api_url(&self, path: &str) -> Result<Url> {
@@ -1268,11 +1398,18 @@ enum BilibiliMediaKind {
         source_kind: BiliSourceKind,
         parts: Vec<BiliPart>,
         current_index: usize,
-        cached_streams: BTreeMap<usize, Vec<BiliStream>>,
+        cached_streams: BTreeMap<usize, BiliPartStreams>,
     },
     Gongfang {
         entries: Vec<ArchiveEntry>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct BiliPartStreams {
+    streams: Vec<BiliStream>,
+    higher_unavailable_qualities: Vec<String>,
+    authenticated: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1305,6 +1442,7 @@ struct BiliSubtitle {
 struct BiliStream {
     id: String,
     label: String,
+    aliases: Vec<String>,
     width: Option<u32>,
     height: Option<u32>,
     size: Option<u64>,
@@ -1314,38 +1452,59 @@ struct BiliStream {
 
 impl BilibiliMedia {
     pub fn inspect(&self) -> InspectDocument {
-        let (qualities, parts, ffmpeg) = match &self.kind {
+        let (qualities, parts, ffmpeg, warnings) = match &self.kind {
             BilibiliMediaKind::Playable {
                 parts,
                 current_index,
                 cached_streams,
                 ..
-            } => (
-                cached_streams
-                    .get(current_index)
+            } => {
+                let current_streams = cached_streams.get(current_index);
+                let warnings = current_streams
+                    .and_then(|part_streams| {
+                        if part_streams.higher_unavailable_qualities.is_empty() {
+                            return None;
+                        }
+                        let list = part_streams.higher_unavailable_qualities.join(", ");
+                        let suffix = if part_streams.authenticated {
+                            "Bilibili VIP permission may be required"
+                        } else {
+                            "Bilibili login or VIP permission may be required"
+                        };
+                        Some(format!(
+                            "Higher qualities exist ({list}) but are unavailable in the current session; {suffix}"
+                        ))
+                    })
                     .into_iter()
-                    .flatten()
-                    .enumerate()
-                    .map(|(index, stream)| QualityChoice {
-                        id: stream.id.clone(),
-                        label: stream.label.clone(),
-                        recommended: index == 0,
-                        width: stream.width,
-                        height: stream.height,
-                        size: stream.size,
-                    })
-                    .collect(),
-                parts
-                    .iter()
-                    .map(|part| PartChoice {
-                        id: format!("part-{}", part.index + 1),
-                        index: (part.index + 1) as u32,
-                        title: part.title.clone(),
-                    })
-                    .collect(),
-                true,
-            ),
-            BilibiliMediaKind::Gongfang { .. } => (Vec::new(), Vec::new(), false),
+                    .collect();
+                (
+                    current_streams
+                        .map(|part_streams| part_streams.streams.as_slice())
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(index, stream)| QualityChoice {
+                            id: stream.id.clone(),
+                            label: stream.label.clone(),
+                            recommended: index == 0,
+                            width: stream.width,
+                            height: stream.height,
+                            size: stream.size,
+                        })
+                        .collect(),
+                    parts
+                        .iter()
+                        .map(|part| PartChoice {
+                            id: format!("part-{}", part.index + 1),
+                            index: (part.index + 1) as u32,
+                            title: part.title.clone(),
+                        })
+                        .collect(),
+                    true,
+                    warnings,
+                )
+            }
+            BilibiliMediaKind::Gongfang { .. } => (Vec::new(), Vec::new(), false, Vec::new()),
         };
         InspectDocument {
             schema_version: SCHEMA_VERSION,
@@ -1366,6 +1525,7 @@ impl BilibiliMedia {
                 login: self.requires_login,
                 ffmpeg,
             },
+            warnings,
         }
     }
 
@@ -1399,13 +1559,15 @@ impl BilibiliMedia {
                 }
                 let mut tasks = Vec::new();
                 for part in &selected {
-                    let streams = if let Some(streams) = cached_streams.get(&part.index) {
+                    let part_streams = if let Some(streams) = cached_streams.get(&part.index) {
                         streams.clone()
                     } else {
                         self.resolver.fetch_part_streams(*source_kind, part).await?
                     };
-                    let stream =
-                        pick_stream(&streams, selection.quality.as_deref().unwrap_or("best"))?;
+                    let stream = pick_stream(
+                        &part_streams.streams,
+                        selection.quality.as_deref().unwrap_or("best"),
+                    )?;
                     let default_stem = self.file_stem((selected.len() > 1).then_some(*part));
                     let relative_path = selection
                         .output
@@ -1533,6 +1695,7 @@ fn build_streams(data: &Item) -> Vec<BiliStream> {
         streams.push(BiliStream {
             id: quality.to_string(),
             label: quality_name(data, quality),
+            aliases: quality_aliases(data, quality),
             width: positive_u32(video.get("width")),
             height: positive_u32(video.get("height")),
             size: estimate_dash_size(data, dash, total_bandwidth),
@@ -1682,6 +1845,103 @@ fn default_quality_name(quality: u32) -> String {
     }
 }
 
+fn quality_aliases(data: &Item, quality: u32) -> Vec<String> {
+    let mut aliases = Vec::new();
+    let is_known_quality = matches!(
+        quality,
+        127 | 126 | 125 | 120 | 116 | 112 | 80 | 74 | 64 | 32 | 16
+    );
+    if let Some(format) = data
+        .get("support_formats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .find(|format| positive_u32(format.get("quality")) == Some(quality))
+    {
+        for key in ["new_description", "format"] {
+            if let Some(value) = string_value(format.get(key)) {
+                aliases.push(value);
+            }
+        }
+        if let Some(display_desc) = string_value(format.get("display_desc")) {
+            if let Some(superscript) = string_value(format.get("superscript")) {
+                aliases.push(format!("{display_desc} {superscript}"));
+            } else if !is_known_quality {
+                aliases.push(display_desc);
+            }
+        }
+    }
+    if let Some(index) = data
+        .get("accept_quality")
+        .and_then(Value::as_array)
+        .and_then(|qualities| {
+            qualities
+                .iter()
+                .position(|value| positive_u32(Some(value)) == Some(quality))
+        })
+        && let Some(value) = data
+            .get("accept_description")
+            .and_then(Value::as_array)
+            .and_then(|descriptions| descriptions.get(index))
+            .and_then(|value| string_value(Some(value)))
+    {
+        aliases.push(value);
+    }
+    aliases.push(default_quality_name(quality));
+    let static_aliases: &[&str] = match quality {
+        127 => &["8k", "4320p"],
+        126 => &["dolby", "dolbyvision", "dolby vision", "杜比视界"],
+        125 => &["hdr", "hdr真彩"],
+        120 => &["4k", "2160p"],
+        116 => &["1080p60", "1080p60fps", "1080p高帧率"],
+        112 => &["1080p+", "1080p_high", "1080phigh", "1080p高码率"],
+        80 => &["1080p", "1080"],
+        74 => &["720p60", "720p60fps"],
+        64 => &["720p", "720"],
+        32 => &["480p", "480"],
+        16 => &["360p", "360"],
+        _ => &[],
+    };
+    aliases.extend(static_aliases.iter().map(|alias| (*alias).to_owned()));
+    unique_strings(aliases)
+}
+
+fn higher_unavailable_qualities(data: &Item, streams: &[BiliStream]) -> Vec<String> {
+    let highest_available = streams
+        .iter()
+        .filter_map(|stream| stream.id.parse::<u32>().ok())
+        .max()
+        .unwrap_or(0);
+    if highest_available == 0 {
+        return Vec::new();
+    }
+    let mut higher_ids = BTreeSet::new();
+    if let Some(formats) = data.get("support_formats").and_then(Value::as_array) {
+        for format in formats.iter().filter_map(Value::as_object) {
+            if let Some(quality) = positive_u32(format.get("quality"))
+                && quality > highest_available
+            {
+                higher_ids.insert(quality);
+            }
+        }
+    }
+    if let Some(qualities) = data.get("accept_quality").and_then(Value::as_array) {
+        for value in qualities {
+            if let Some(quality) = positive_u32(Some(value))
+                && quality > highest_available
+            {
+                higher_ids.insert(quality);
+            }
+        }
+    }
+    higher_ids
+        .into_iter()
+        .rev()
+        .map(|quality| format!("{quality}({})", quality_name(data, quality)))
+        .collect()
+}
+
 fn codec_rank(codec: Option<u32>) -> u8 {
     match codec {
         Some(13) => 3,
@@ -1696,10 +1956,20 @@ fn pick_stream<'a>(streams: &'a [BiliStream], quality: &str) -> Result<&'a BiliS
     if wanted.is_empty() || wanted == "best" {
         return streams.first().ok_or_else(no_dash_error);
     }
+    if let Some(stream) = streams.iter().find(|stream| {
+        stream.id.eq_ignore_ascii_case(&wanted) || stream.label.eq_ignore_ascii_case(&wanted)
+    }) {
+        return Ok(stream);
+    }
+    let normalized = normalize_quality_token(&wanted);
     streams
         .iter()
         .find(|stream| {
-            stream.id.eq_ignore_ascii_case(&wanted) || stream.label.eq_ignore_ascii_case(&wanted)
+            normalize_quality_token(&stream.label) == normalized
+                || stream
+                    .aliases
+                    .iter()
+                    .any(|alias| normalize_quality_token(alias) == normalized)
         })
         .ok_or_else(|| {
             AppError::new(
@@ -1715,6 +1985,14 @@ fn pick_stream<'a>(streams: &'a [BiliStream], quality: &str) -> Result<&'a BiliS
                 false,
             )
         })
+}
+
+fn normalize_quality_token(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 fn select_parts<'a>(
@@ -2149,6 +2427,8 @@ fn api_response_error(payload: &Value, owner: &str) -> AppError {
     let message = string_value(payload.get("message")).unwrap_or_default();
     let error_code = if matches!(code, -101 | -10403 | -403) {
         "auth.required"
+    } else if matches!(code, -412 | -352) {
+        "platform.risk_control"
     } else {
         "platform.remote_error"
     };
@@ -2160,6 +2440,28 @@ fn api_response_error(payload: &Value, owner: &str) -> AppError {
         false,
     )
     .with_context("remoteCode", code)
+}
+
+fn risk_control_http_error(status: StatusCode) -> AppError {
+    AppError::new(
+        "platform.risk_control",
+        format!(
+            "bilibili request was rejected by risk control (HTTP {}); try logging in with --bilibili-auth or providing a browser cookies file via --cookies",
+            status.as_u16()
+        ),
+        false,
+    )
+    .with_context("status", status.as_u16())
+}
+
+fn parse_bilibili_json(text: &str) -> Result<Value> {
+    serde_json::from_str(text).map_err(|error| {
+        AppError::new(
+            "platform.invalid_response",
+            format!("invalid bilibili JSON response: {error}"),
+            false,
+        )
+    })
 }
 
 fn no_dash_error() -> AppError {
@@ -2251,10 +2553,18 @@ fn page_headers(cookie: Option<&str>) -> reqwest::header::HeaderMap {
         REFERER.parse().expect("valid referer"),
     );
     headers.insert(
+        reqwest::header::ORIGIN,
+        ORIGIN.parse().expect("valid origin"),
+    );
+    headers.insert(
         reqwest::header::ACCEPT,
         "application/json, text/plain, */*"
             .parse()
             .expect("valid accept"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT_LANGUAGE,
+        ACCEPT_LANGUAGE.parse().expect("valid accept language"),
     );
     if let Some(cookie) = cookie
         && let Ok(cookie) = cookie.parse()
@@ -2262,6 +2572,39 @@ fn page_headers(cookie: Option<&str>) -> reqwest::header::HeaderMap {
         headers.insert(reqwest::header::COOKIE, cookie);
     }
     headers
+}
+
+fn cookie_has_name(cookie: Option<&str>, target: &str) -> bool {
+    let Some(cookie) = cookie else {
+        return false;
+    };
+    cookie.split(';').any(|pair| {
+        let Some((name, value)) = pair.trim().split_once('=') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case(target) && !value.trim().is_empty()
+    })
+}
+
+fn merge_cookie_headers(base: Option<&str>, extra: Option<&str>) -> Option<String> {
+    let mut pairs = Vec::new();
+    let mut seen = BTreeSet::new();
+    for header in [base, extra].into_iter().flatten() {
+        for raw_pair in header.split(';') {
+            let pair = raw_pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            if let Some((name, _)) = pair.split_once('=') {
+                let key = name.trim().to_ascii_lowercase();
+                if key.is_empty() || !seen.insert(key) {
+                    continue;
+                }
+            }
+            pairs.push(pair.to_owned());
+        }
+    }
+    (!pairs.is_empty()).then(|| pairs.join("; "))
 }
 
 fn download_sources(urls: &[String]) -> Vec<DownloadSource> {

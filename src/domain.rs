@@ -23,6 +23,8 @@ pub struct InspectDocument {
     pub media: MediaView,
     pub choices: MediaChoices,
     pub requirements: MediaRequirements,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

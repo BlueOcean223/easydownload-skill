@@ -23,6 +23,7 @@ fn help_exposes_the_v2_command_model() {
         assert!(stdout.contains(command), "help should mention {command}");
     }
     assert!(stdout.contains("--cookies"));
+    assert!(stdout.contains("Path to a raw Cookie header file or Netscape cookies.txt"));
 
     let execute = Command::new(env!("CARGO_BIN_EXE_easydl"))
         .args(["execute", "--help"])
@@ -72,6 +73,39 @@ fn bilibili_auth_actions_validate_action_specific_arguments() {
     assert!(!download_option.status.success());
     let error: serde_json::Value = serde_json::from_slice(&download_option.stderr).unwrap();
     assert_eq!(error["error"]["code"], "cli.invalid_arguments");
+}
+
+#[test]
+fn cookies_flag_fails_fast_for_inline_cookie_strings_and_missing_files() {
+    let inline = Command::new(env!("CARGO_BIN_EXE_easydl"))
+        .args([
+            "--cookies",
+            "buvid3=secret-inline-token",
+            "inspect",
+            "BV1xx411c7mD",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!inline.status.success());
+    let stderr = String::from_utf8(inline.stderr).unwrap();
+    assert!(!stderr.contains("secret-inline-token"));
+    let error: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(error["error"]["code"], "cli.invalid_arguments");
+
+    let missing = Command::new(env!("CARGO_BIN_EXE_easydl"))
+        .args([
+            "--cookies",
+            "/nonexistent/easydl-missing-cookies.txt",
+            "inspect",
+            "BV1xx411c7mD",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&missing.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "filesystem.io");
 }
 
 #[test]

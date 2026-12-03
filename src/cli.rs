@@ -35,7 +35,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "PATH",
-        help = "Raw Cookie header or Netscape cookies.txt path"
+        help = "Path to a raw Cookie header file or Netscape cookies.txt"
     )]
     pub cookies: Option<PathBuf>,
 
@@ -321,6 +321,9 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
                 if !inspect.choices.images.is_empty() {
                     println!("images: {}", inspect.choices.images.len());
                 }
+                for warning in &inspect.warnings {
+                    println!("warning: {warning}");
+                }
             }
             Ok(true)
         }
@@ -375,6 +378,9 @@ async fn resolve_input(
     cookies_path: Option<PathBuf>,
     context: &AppContext,
 ) -> Result<ResolvedMedia> {
+    if let Some(path) = cookies_path.as_deref() {
+        crate::credentials::validate_cookie_file(path).await?;
+    }
     let options = ResolveOptions {
         proxy,
         timeout: Duration::from_secs(30),
@@ -644,6 +650,9 @@ async fn run_execution(
     cookies_path: Option<PathBuf>,
     context: &AppContext,
 ) -> Result<bool> {
+    if let Some(path) = cookies_path.as_deref() {
+        crate::credentials::validate_cookie_file(path).await?;
+    }
     let sink: Arc<dyn EventSink> = if args.json_progress {
         Arc::new(JsonProgressSink)
     } else {

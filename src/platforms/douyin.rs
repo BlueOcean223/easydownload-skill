@@ -709,6 +709,7 @@ impl DouyinMedia {
                 login: false,
                 ffmpeg: false,
             },
+            warnings: Vec::new(),
         }
     }
 

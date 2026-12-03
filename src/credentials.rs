@@ -44,12 +44,10 @@ impl CredentialStore {
     }
 
     pub(crate) async fn explicit_cookie_header_for(&self, url: &Url) -> Result<Option<String>> {
-        if let Some(path) = self.cookies_path.as_deref()
-            && let Ok(Some(header)) = load_cookie_file(path, url).await
-        {
-            return Ok(Some(header));
-        }
-        Ok(None)
+        let Some(path) = self.cookies_path.as_deref() else {
+            return Ok(None);
+        };
+        load_cookie_file(path, url).await
     }
 
     pub(crate) async fn cookie_header_for(&self, url: &Url) -> Result<Option<String>> {
@@ -170,41 +168,109 @@ pub(crate) fn default_config_dir() -> PathBuf {
         .join(".config/easydl")
 }
 
+pub(crate) async fn validate_cookie_file(path: &Path) -> Result<()> {
+    let text = read_cookie_file_text(path).await?;
+    if parse_raw_cookie_header(&text).is_some() {
+        return Ok(());
+    }
+    let parsed = parse_netscape_cookies(&text, None);
+    if parsed.recognized_format {
+        return Ok(());
+    }
+    Err(invalid_cookies_file_error(path))
+}
+
 async fn load_cookie_file(path: &Path, url: &Url) -> Result<Option<String>> {
-    let text = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|error| AppError::filesystem("read cookies file", path, &error))?;
+    let text = read_cookie_file_text(path).await?;
     if let Some(header) = parse_raw_cookie_header(&text) {
         return Ok(Some(header));
     }
 
-    let host = url.host_str().unwrap_or_default();
-    let request_path = if url.path().is_empty() {
-        "/"
-    } else {
-        url.path()
-    };
-    let secure_request = url.scheme() == "https";
+    let parsed = parse_netscape_cookies(&text, Some(url));
+    if !parsed.pairs.is_empty() {
+        return Ok(Some(parsed.pairs.join("; ")));
+    }
+    if parsed.recognized_format {
+        return Ok(None);
+    }
+    Err(invalid_cookies_file_error(path))
+}
+
+async fn read_cookie_file_text(path: &Path) -> Result<String> {
+    tokio::fs::read_to_string(path).await.map_err(|error| {
+        if looks_like_raw_cookie_argument(path) {
+            AppError::new(
+                "cli.invalid_arguments",
+                "--cookies expects a path to a cookie file (raw Cookie header file or Netscape cookies.txt), not an inline Cookie string",
+                false,
+            )
+        } else {
+            AppError::filesystem("read cookies file", path, &error)
+        }
+    })
+}
+
+fn invalid_cookies_file_error(path: &Path) -> AppError {
+    AppError::new(
+        "auth.cookies_invalid",
+        "cookies file must contain a single raw Cookie header line or valid Netscape cookies.txt entries",
+        false,
+    )
+    .with_context("path", path.to_string_lossy().to_string())
+}
+
+struct ParsedNetscapeCookies {
+    recognized_format: bool,
+    pairs: Vec<String>,
+}
+
+fn parse_netscape_cookies(text: &str, url: Option<&Url>) -> ParsedNetscapeCookies {
+    let host = url.and_then(Url::host_str).unwrap_or_default();
+    let request_path = url
+        .map(Url::path)
+        .filter(|path| !path.is_empty())
+        .unwrap_or("/");
+    let secure_request = url.is_some_and(|url| url.scheme() == "https");
     let now = OffsetDateTime::now_utc().unix_timestamp();
+
+    let mut saw_netscape_header = false;
+    let mut valid_rows = 0_usize;
+    let mut invalid_non_comment_rows = 0_usize;
     let mut pairs = Vec::new();
+
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || (trimmed.starts_with('#') && !trimmed.starts_with("#HttpOnly_")) {
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') && !trimmed.starts_with("#HttpOnly_") {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("netscape http cookie file") || lower.contains("http cookie file") {
+                saw_netscape_header = true;
+            }
             continue;
         }
         let fields = trimmed.split('\t').collect::<Vec<_>>();
         if fields.len() < 7 {
+            invalid_non_comment_rows += 1;
             continue;
         }
         let domain = fields[0].strip_prefix("#HttpOnly_").unwrap_or(fields[0]);
+        let name = fields[5];
+        if domain.is_empty() || name.is_empty() {
+            invalid_non_comment_rows += 1;
+            continue;
+        }
+        valid_rows += 1;
+        if url.is_none() {
+            continue;
+        }
         let include_subdomains = fields[1].eq_ignore_ascii_case("true") || domain.starts_with('.');
         let cookie_path = if fields[2].is_empty() { "/" } else { fields[2] };
         let secure = fields[3].eq_ignore_ascii_case("true");
         let expiry = fields[4].parse::<i64>().ok();
-        let name = fields[5];
         let value = fields[6..].join("\t");
-        if name.is_empty()
-            || (secure && !secure_request)
+        if (secure && !secure_request)
             || expiry.is_some_and(|expiry| expiry > 0 && expiry < now)
             || !domain_matches(host, domain, include_subdomains)
             || !request_path.starts_with(cookie_path)
@@ -213,7 +279,22 @@ async fn load_cookie_file(path: &Path, url: &Url) -> Result<Option<String>> {
         }
         pairs.push(format!("{name}={value}"));
     }
-    Ok((!pairs.is_empty()).then(|| pairs.join("; ")))
+
+    ParsedNetscapeCookies {
+        recognized_format: valid_rows > 0 || (saw_netscape_header && invalid_non_comment_rows == 0),
+        pairs,
+    }
+}
+
+fn looks_like_raw_cookie_argument(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    let candidate = trimmed
+        .strip_prefix("Cookie:")
+        .or_else(|| trimmed.strip_prefix("cookie:"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    parse_raw_cookie_header(candidate).is_some()
 }
 
 fn parse_raw_cookie_header(text: &str) -> Option<String> {
@@ -229,14 +310,47 @@ fn parse_raw_cookie_header(text: &str) -> Option<String> {
     if line.starts_with('#') || line.contains('\t') {
         return None;
     }
-    let valid = line.split(';').all(|pair| {
-        let pair = pair.trim();
+    let pairs = line
+        .split(';')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .collect::<Vec<_>>();
+    if pairs.is_empty() {
+        return None;
+    }
+    let valid = pairs.iter().all(|pair| {
         let Some((name, _)) = pair.split_once('=') else {
             return false;
         };
-        !name.is_empty() && !name.chars().any(char::is_whitespace)
+        is_valid_cookie_name(name.trim())
     });
-    valid.then(|| line.to_owned())
+    valid.then(|| pairs.join("; "))
+}
+
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_graphic()
+                && !matches!(
+                    byte,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
 }
 
 fn normalize_bilibili_cookie_header(header: &str) -> String {
@@ -341,7 +455,11 @@ struct BilibiliAuth {
 
 #[cfg(test)]
 mod tests {
-    use super::{CredentialStore, canonical_cookie_value, parse_raw_cookie_header};
+    use std::path::PathBuf;
+
+    use super::{
+        CredentialStore, canonical_cookie_value, parse_raw_cookie_header, validate_cookie_file,
+    };
     use tempfile::tempdir;
     use url::Url;
 
@@ -357,7 +475,71 @@ mod tests {
             parse_raw_cookie_header("SESSDATA=abc; bili_jct=def\n"),
             Some("SESSDATA=abc; bili_jct=def".to_owned())
         );
+        assert_eq!(
+            parse_raw_cookie_header("buvid3=abc;\n"),
+            Some("buvid3=abc".to_owned())
+        );
         assert_eq!(parse_raw_cookie_header("# Netscape\n"), None);
+        assert_eq!(parse_raw_cookie_header("/tmp/foo=bar.txt"), None);
+    }
+
+    #[tokio::test]
+    async fn fails_fast_on_inline_raw_cookies_missing_files_and_invalid_cookie_files() {
+        let config = tempdir().unwrap();
+        let url = Url::parse("https://api.bilibili.com/x/web-interface/view").unwrap();
+
+        let inline = CredentialStore::new(
+            config.path().to_path_buf(),
+            Some(PathBuf::from("buvid3=secret-buvid; SESSDATA=secret-sess")),
+        );
+        let inline_error = inline.explicit_cookie_header_for(&url).await.unwrap_err();
+        assert_eq!(inline_error.info.code, "cli.invalid_arguments");
+        assert!(!inline_error.info.message.contains("secret-buvid"));
+        assert!(!inline_error.info.message.contains("secret-sess"));
+        assert!(inline_error.info.context.is_empty());
+
+        let missing_path = config.path().join("does-not-exist.txt");
+        let missing = CredentialStore::new(config.path().to_path_buf(), Some(missing_path.clone()));
+        let missing_error = missing.explicit_cookie_header_for(&url).await.unwrap_err();
+        assert_eq!(missing_error.info.code, "filesystem.io");
+        assert_eq!(
+            validate_cookie_file(&missing_path)
+                .await
+                .unwrap_err()
+                .info
+                .code,
+            "filesystem.io"
+        );
+
+        let invalid_path = config.path().join("invalid-cookies.txt");
+        tokio::fs::write(&invalid_path, "{\"secret\":\"not-a-cookie-file\"}\n")
+            .await
+            .unwrap();
+        let invalid = CredentialStore::new(config.path().to_path_buf(), Some(invalid_path.clone()));
+        let invalid_error = invalid.explicit_cookie_header_for(&url).await.unwrap_err();
+        assert_eq!(invalid_error.info.code, "auth.cookies_invalid");
+        assert!(!invalid_error.info.message.contains("not-a-cookie-file"));
+
+        let netscape_path = config.path().join("netscape-cookies.txt");
+        tokio::fs::write(
+            &netscape_path,
+            "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\t123\n",
+        )
+        .await
+        .unwrap();
+        validate_cookie_file(&netscape_path).await.unwrap();
+        let netscape = CredentialStore::new(config.path().to_path_buf(), Some(netscape_path));
+        assert_eq!(
+            netscape.explicit_cookie_header_for(&url).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            netscape
+                .explicit_cookie_header_for(&Url::parse("https://www.example.com/").unwrap())
+                .await
+                .unwrap(),
+            Some("sid=123".to_owned())
+        );
     }
 
     #[tokio::test]

@@ -153,7 +153,7 @@ EASYDL_CONFIG_DIR → XDG_CONFIG_HOME/easydl → ~/.config/easydl
   easydl --cookies /secure/path/cookies.txt download '<链接>' --json
   ```
 
-- 支持 raw Cookie Header 文件和 Netscape cookies.txt。
+- 支持 raw Cookie Header 文件和 Netscape cookies.txt；`--cookies` 仅接受文件路径，路径不存在、格式非法或误传内联 Cookie 字符串时会立即失败报错。
 - Netscape Cookie 会按 domain、path、secure 和 expiry 过滤。
 - B站 credential 只会发送到明确 allowlist 中的 HTTPS 标准端口 origin；每次 redirect 都重新检查 scope。
 - Inspect、Plan、progress、summary 和结构化错误不得包含 secret。

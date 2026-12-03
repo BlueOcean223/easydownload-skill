@@ -35,6 +35,9 @@ const SIZED_BVID: &str = "BV1sz411c7mD";
 const CDN_BVID: &str = "BV1cd411c7mD";
 const REDIRECT_BVID: &str = "BV1rd411c7mD";
 const FLAC_BVID: &str = "BV1fl411c7mD";
+const REAL_LABELS_BVID: &str = "BV1rl411c7mD";
+const RISK_RETRY_BVID: &str = "BV1rk411c7mD";
+const RISK_HARD_BVID: &str = "BV1rh411c7mD";
 
 #[tokio::test]
 async fn resolves_b23_video_and_lazily_plans_all_dash_parts() {
@@ -413,6 +416,179 @@ async fn uses_stored_or_explicit_cookie_credentials_only_during_resolution() {
     );
 }
 
+#[tokio::test]
+async fn sends_try_look_only_for_unauthenticated_video_playurl() {
+    let server = BiliServer::start().await;
+    let config = tempdir().unwrap();
+
+    server
+        .resolver_with_credentials(config.path(), None)
+        .resolve(BVID)
+        .await
+        .unwrap();
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.contains("/x/player/playurl?") && request.contains("try_look=1"))
+    );
+
+    server.clear_requests();
+    let anonymous_cookies = config.path().join("buvid-only.txt");
+    tokio::fs::write(&anonymous_cookies, "buvid3=anon-device-cookie\n")
+        .await
+        .unwrap();
+    server
+        .resolver_with_credentials(config.path(), Some(anonymous_cookies))
+        .resolve(BVID)
+        .await
+        .unwrap();
+    assert!(server.requests().iter().any(|request| {
+        request.contains("/x/player/playurl?")
+            && request.contains("try_look=1")
+            && request.contains("cookie=buvid3=anon-device-cookie")
+    }));
+
+    server.clear_requests();
+    tokio::fs::write(
+        config.path().join("auth.json"),
+        r#"{"bilibili":{"sessData":"logged-in-sess","updatedAt":"2026-01-01T00:00:00Z"}}"#,
+    )
+    .await
+    .unwrap();
+    server
+        .resolver_with_credentials(config.path(), None)
+        .resolve(BVID)
+        .await
+        .unwrap();
+    assert!(server.requests().iter().any(|request| {
+        request.contains("/x/player/playurl?")
+            && !request.contains("try_look=")
+            && request.contains("cookie=SESSDATA=logged-in-sess")
+    }));
+}
+
+#[tokio::test]
+async fn matches_human_readable_quality_aliases_and_warns_about_higher_unavailable_qualities() {
+    let server = BiliServer::start().await;
+    let media = server.resolver().resolve(REAL_LABELS_BVID).await.unwrap();
+    let inspect = media.inspect();
+    assert_eq!(inspect.choices.qualities[0].id, "80");
+    assert_eq!(inspect.choices.qualities[0].label, "1080P 高清");
+    assert!(!inspect.requirements.login);
+    assert_eq!(inspect.warnings.len(), 1);
+    assert!(inspect.warnings[0].contains("120(4K 超清)"));
+    assert!(inspect.warnings[0].contains("112(1080P 高码率)"));
+
+    for selector in ["1080p", "1080P", "1080", "1080P 高清", "80"] {
+        let plan = media
+            .create_plan(&PlanSelection {
+                quality: Some(selector.to_owned()),
+                ..PlanSelection::default()
+            })
+            .await
+            .unwrap();
+        assert_mux_sources(
+            &plan.tasks[0],
+            &server.url("/media/555-80.m4s"),
+            &server.url("/audio/555.m4s"),
+        );
+    }
+
+    for selector in ["720p", "720P 高清", "64"] {
+        let plan = media
+            .create_plan(&PlanSelection {
+                quality: Some(selector.to_owned()),
+                ..PlanSelection::default()
+            })
+            .await
+            .unwrap();
+        assert_mux_sources(
+            &plan.tasks[0],
+            &server.url("/media/555-64.m4s"),
+            &server.url("/audio/555.m4s"),
+        );
+    }
+
+    let missing_higher = media
+        .create_plan(&PlanSelection {
+            quality: Some("4k".to_owned()),
+            ..PlanSelection::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_higher.info.code, "selection.quality_not_found");
+
+    // When both 112 (1080P 高码率) and 80 (1080P 高清) are available,
+    // 1080p must still resolve unambiguously to 80 and 1080p+ to 112.
+    let config = tempdir().unwrap();
+    tokio::fs::write(
+        config.path().join("auth.json"),
+        r#"{"bilibili":{"sessData":"vip-sess","updatedAt":"2026-01-01T00:00:00Z"}}"#,
+    )
+    .await
+    .unwrap();
+    let vip_media = server
+        .resolver_with_credentials(config.path(), None)
+        .resolve(REAL_LABELS_BVID)
+        .await
+        .unwrap();
+    let vip_inspect = vip_media.inspect();
+    assert_eq!(vip_inspect.choices.qualities[0].id, "112");
+    assert_eq!(vip_inspect.warnings.len(), 1);
+    assert!(vip_inspect.warnings[0].contains("120(4K 超清)"));
+    assert!(vip_inspect.warnings[0].contains("VIP permission"));
+
+    let plan_1080p = vip_media
+        .create_plan(&PlanSelection {
+            quality: Some("1080p".to_owned()),
+            ..PlanSelection::default()
+        })
+        .await
+        .unwrap();
+    assert_mux_sources(
+        &plan_1080p.tasks[0],
+        &server.url("/media/555-80.m4s"),
+        &server.url("/audio/555.m4s"),
+    );
+
+    let plan_1080p_plus = vip_media
+        .create_plan(&PlanSelection {
+            quality: Some("1080p+".to_owned()),
+            ..PlanSelection::default()
+        })
+        .await
+        .unwrap();
+    assert_mux_sources(
+        &plan_1080p_plus.tasks[0],
+        &server.url("/media/555-112.m4s"),
+        &server.url("/audio/555.m4s"),
+    );
+}
+
+#[tokio::test]
+async fn retries_http_412_with_ephemeral_buvid3_and_classifies_persistent_risk_control() {
+    let server = BiliServer::start().await;
+    let media = server.resolver().resolve(RISK_RETRY_BVID).await.unwrap();
+    assert_eq!(media.inspect().media.title, "风控重试视频");
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains("/x/frontend/finger/spi"))
+    );
+    assert!(requests.iter().any(|request| {
+        request.contains("/x/player/playurl?")
+            && request.contains("try_look=1")
+            && request.contains("buvid3=ephemeral-b3")
+            && request.contains("buvid4=ephemeral-b4")
+    }));
+
+    let blocked = server.resolver().resolve(RISK_HARD_BVID).await.unwrap_err();
+    assert_eq!(blocked.info.code, "platform.risk_control");
+    assert_eq!(blocked.info.context["status"], 412);
+}
+
 fn assert_mux_sources(task: &DownloadTask, video: &str, audio: &str) {
     let DownloadTask::Mux { tracks, .. } = task else {
         panic!("expected mux task");
@@ -501,6 +677,7 @@ impl BiliServer {
                 }),
             )
             .route("/x/web-interface/view", get(video_view))
+            .route("/x/frontend/finger/spi", get(finger_spi))
             .route("/x/player/v2", get(player_v2))
             .route("/x/player/playurl", get(video_playurl))
             .route("/pgc/view/web/season", get(bangumi_season))
@@ -587,6 +764,24 @@ async fn video_view(
 ) -> Response<Body> {
     record(&state, &uri, &headers);
     let bvid = query.get("bvid").map(String::as_str).unwrap_or(BVID);
+    if bvid == RISK_HARD_BVID {
+        return Response::builder()
+            .status(StatusCode::PRECONDITION_FAILED)
+            .body(Body::empty())
+            .unwrap();
+    }
+    if bvid == RISK_RETRY_BVID {
+        let has_buvid3 = headers
+            .get(header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|cookie| cookie.contains("buvid3=ephemeral-b3"));
+        if !has_buvid3 {
+            return Response::builder()
+                .status(StatusCode::PRECONDITION_FAILED)
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
     let (cid, title, pages) = match bvid {
         "BVcol1" => (
             111,
@@ -624,6 +819,16 @@ async fn video_view(
             "无损音轨视频",
             vec![json!({ "cid": 778, "page": 1, "part": "无损音轨视频", "duration": 60 })],
         ),
+        REAL_LABELS_BVID => (
+            555,
+            "真实清晰度文案视频",
+            vec![json!({ "cid": 555, "page": 1, "part": "真实清晰度文案视频", "duration": 60 })],
+        ),
+        RISK_RETRY_BVID => (
+            666,
+            "风控重试视频",
+            vec![json!({ "cid": 666, "page": 1, "part": "风控重试视频", "duration": 60 })],
+        ),
         _ => (
             111,
             "普通视频",
@@ -644,6 +849,22 @@ async fn video_view(
             "owner": { "name": "UP主" },
             "cid": cid,
             "pages": pages
+        }
+    }))
+}
+
+async fn finger_spi(
+    State(state): State<TestState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response<Body> {
+    record(&state, &uri, &headers);
+    json_response(json!({
+        "code": 0,
+        "message": "0",
+        "data": {
+            "b_3": "ephemeral-b3",
+            "b_4": "ephemeral-b4"
         }
     }))
 }
@@ -740,6 +961,65 @@ async fn video_playurl(
                             "bandwidth": 512_000
                         }
                     }
+                }
+            }
+        }));
+    }
+    if cid == 555 {
+        let is_vip = headers
+            .get(header::COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|cookie| cookie.contains("SESSDATA=vip-sess"));
+        let mut videos = vec![
+            json!({
+                "id": 80,
+                "baseUrl": format!("{}/media/555-80.m4s", state.base),
+                "bandwidth": 1_200_000,
+                "width": 1920,
+                "height": 1080,
+                "codecid": 13
+            }),
+            json!({
+                "id": 64,
+                "baseUrl": format!("{}/media/555-64.m4s", state.base),
+                "bandwidth": 700_000,
+                "width": 1280,
+                "height": 720,
+                "codecid": 12
+            }),
+        ];
+        if is_vip {
+            videos.insert(
+                0,
+                json!({
+                    "id": 112,
+                    "baseUrl": format!("{}/media/555-112.m4s", state.base),
+                    "bandwidth": 2_400_000,
+                    "width": 1920,
+                    "height": 1080,
+                    "codecid": 13
+                }),
+            );
+        }
+        return json_response(json!({
+            "code": 0,
+            "data": {
+                "timelength": 60_000,
+                "accept_quality": [120, 112, 80, 64],
+                "accept_description": ["4K 超清", "1080P 高码率", "1080P 高清", "720P 高清"],
+                "support_formats": [
+                    { "quality": 120, "new_description": "4K 超清", "display_desc": "4K", "format": "hdflv2_4k" },
+                    { "quality": 112, "new_description": "1080P 高码率", "display_desc": "1080P", "superscript": "高码率", "format": "hdflv2" },
+                    { "quality": 80, "new_description": "1080P 高清", "display_desc": "1080P", "format": "flv" },
+                    { "quality": 64, "new_description": "720P 高清", "display_desc": "720P", "format": "flv720" }
+                ],
+                "dash": {
+                    "video": videos,
+                    "audio": [{
+                        "id": 30280,
+                        "baseUrl": format!("{}/audio/555.m4s", state.base),
+                        "bandwidth": 128_000
+                    }]
                 }
             }
         }));

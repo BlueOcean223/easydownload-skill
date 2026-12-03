@@ -374,6 +374,7 @@ impl KuaishouMedia {
                 login: false,
                 ffmpeg: false,
             },
+            warnings: Vec::new(),
         }
     }
 
