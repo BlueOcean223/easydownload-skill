@@ -13,6 +13,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - 下载执行器新增 `--dedupe` / `--no-dedupe` 内容级 SHA-256 去重（ZIP 归档与目录多文件模式均生效，`download --comments` 默认开启），自动跳过作者重复回复上传的字节相同原图。
   - `douyin-open-cli` 调用增加对瞬时网关 HTTP 5xx / 超时的自动重试，并补全集成测试与 `SKILL.md` / `README.md` 文档。
 
+### Security
+- **配置目录与私有文件存储加固**：未设置 `EASYDL_CONFIG_DIR` / `XDG_CONFIG_HOME` / `HOME`（及 Windows `APPDATA` / `LOCALAPPDATA` / `USERPROFILE`）时显式 fail-closed，不再回退写入当前工作目录；私有文件与配置目录读写拒绝符号链接与非普通文件、使用 OS 随机临时文件名 + `fchmod 0600` + 进程/文件双锁原子替换，且 `auth.json` / 扫码轮询解析失败不再回显原始凭据内容。
+- **凭据作用域与跳转/SSRF 防护**：所有 HTTP 客户端统一校验代理 scheme 与主机；显式重定向仅遵循 `301/302/303/307/308`、禁止 HTTPS→HTTP 降级、阻止非回环来源跳转至回环/私网/链路本地地址、跨源自动剥离敏感与自定义请求头；`CredentialStore` 严格校验 B 站 HTTPS origin allowlist，且显式传入 `--cookies` 时永不回退读取本地 `auth.json`。
+- **FFmpeg 与外部 CLI 安全**：FFmpeg 混流强制启用 `-protocol_whitelist file`、`-format_whitelist` 白名单与 600s 执行超时，失败或超时自动清理 `.part` 文件；`douyin-open-cli` 调用严格校验数字 ID 与分页游标、对非幂等登录/登出操作禁用自动重试、16 MiB stdout 硬上限、超时即刻 `kill` 并在诊断输出中脱敏凭据。
+- **平台解析 SSRF 与路径隔离**：快手 URL 提取与短链重定向强制主机 allowlist 并为 API 响应加上限；小红书原图/原画 token 严格校验段字符与 `origin` 一致性且 `HEAD` 探测禁用重定向；B 站与多平台路由优先匹配显式 URL 再匹配锚定裸 ID，防止分享文本中的 `[EP01]` 劫持路由。
+- **CI/发布流加固**：`rust-release.yml` 改为最小权限（仅 `bundle` job 授予 `contents: write`）、禁用并发取消、收紧 semver tag 正则；`rust.yml` 新增 macOS / Windows 测试矩阵；`smoke-real.sh` 补齐 `--` 参数分隔与 `EASYDL_BIN` 校验。
+
+### Fixed
+- **修复 `--bilibili-auth wait` 参数冲突**：移除重复校验块，使 `--auth-interval-ms` 与 `--auth-timeout-seconds` 可正常配合 `wait` 使用，同时修复 `Set-Cookie` 含逗号值截断、零间隔忙等与过期二维码残余 PNG 清理。
+- **下载器断点续传、分片与原子落盘**：限制 `--chunk-size >= 4 KiB`、分片数 `<= 10,000` 与全局 64 并发 HTTP 传输；分片下载 fail-fast 并以原子计数器上报进度（无锁外发事件）；响应流增加实时超读上限；`--overwrite` 不再在下载前删除旧文件，`Skip`/`Rename` 在 Unix 上采用非覆盖 `hard_link` 发布并加并发目标预留；`--dedupe` 预哈希既有文件并在发布失败时回滚；`probe_source` 瞬时失败不再误删已有 `.part`，支持刷新签名 CDN URL 后的逻辑续传与 partial ZIP 状态精确识别。
+- **平台适配细节修复**：B 站字幕改为在 `create_plan` 时按选中分P懒加载（消除合集/多P N+1 请求）、多P文件名保留 `P01` 序号并消歧重名语言、解析 DASH `deadline` 过期时间；抖音评论区原图文件名改为基于 `cid` + `uri` 哈希的稳定命名（避免点赞变化破坏续传）、`play_addr` 兜底走无水印选择并保留多条备用视频源；快手合并 `mainMvUrls` 镜像并保留图集/音乐多 CDN 回退；统一跨平台文件主名 UTF-8 字节截断与 Windows 保留名转义。
+
 ## [0.2.1] - 2026-12-03
 
 ### Added

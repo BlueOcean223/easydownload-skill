@@ -12,11 +12,11 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: rust-release-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   verify:
@@ -142,6 +142,8 @@ jobs:
     name: Bundle and optionally publish
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -157,8 +159,8 @@ jobs:
           TAG=""
           if [ "$REF_TYPE" = "tag" ]; then TAG="$REF_NAME"; fi
           if [ -n "${INPUT_TAG:-}" ]; then TAG="$INPUT_TAG"; fi
-          if [ -n "$TAG" ] && [[ ! "$TAG" =~ ^v0\.2\.[0-9]+([.-].*)?$ ]]; then
-            echo "Rust releases must use a v0.2.x tag: $TAG" >&2
+          if [ -n "$TAG" ] && [[ ! "$TAG" =~ ^v0\.2\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "Rust releases must use a valid v0.2.x semver tag: $TAG" >&2
             exit 1
           fi
           if [ -n "$TAG" ]; then

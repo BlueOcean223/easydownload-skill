@@ -147,7 +147,7 @@ done      终止事件，含完整汇总
 
 ## 参数速查
 
-Selector（`plan` / `download`）：
+Selector（`plan` / `download`；其中 `--comments` 及评论扫描参数也适用于 `inspect`）：
 
 | 参数 | 说明 |
 |---|---|
@@ -186,7 +186,7 @@ Selector（`plan` / `download`）：
 约束：
 
 - 默认 collision policy 是 skip，适合重复执行和恢复；只有用户明确要求替换时才用 `--overwrite`。`--rename` 会选一个不冲突的新文件名。
-- `--json-progress` 和上表的下载执行选项不能与 `--bilibili-auth` / `--config` 同用，否则返回 `cli.invalid_arguments`；auth 和 config 只用 `--json`。
+- `--json-progress` 和上表的下载执行选项不能与 `--bilibili-auth` / `--douyin-auth` / `--config` 同用，否则返回 `cli.invalid_arguments`；auth 和 config 只用 `--json`。
 - 不带 `--json` / `--json-progress` 时错误是人类文本；带上才是结构化 JSON。`plan` 始终输出结构化错误。
 
 ## Plan v2 工作流
@@ -194,9 +194,14 @@ Selector（`plan` / `download`）：
 需要审查、延迟执行或由浏览器辅助提供可信 CDN URL 时，显式使用 Plan：
 
 ```bash
-easydl plan '<链接>' --quality 1080p > /tmp/plan.json
-easydl execute /tmp/plan.json --json-progress
-cat /tmp/plan.json | easydl execute - --json-progress
+# 推荐直接通过 stdin 管道传递，避免共享临时目录落地
+easydl plan '<链接>' --quality 1080p | easydl execute - --json-progress
+
+# 如需先审查再执行，用 mktemp 创建私密临时文件
+plan_file="$(mktemp)"
+easydl plan '<链接>' --quality 1080p > "$plan_file"
+easydl execute "$plan_file" --json-progress
+rm -f "$plan_file"
 ```
 
 Plan v2 的核心形状：
@@ -361,10 +366,11 @@ CLI > EASYDL_* environment > config.json > defaults
 配置目录：
 
 ```text
-EASYDL_CONFIG_DIR > XDG_CONFIG_HOME/easydl > ~/.config/easydl
+Unix:    EASYDL_CONFIG_DIR > XDG_CONFIG_HOME/easydl > ~/.config/easydl
+Windows: EASYDL_CONFIG_DIR > %APPDATA%\easydl > %LOCALAPPDATA%\easydl > %USERPROFILE%\.config\easydl
 ```
 
-在 agent 沙箱/容器中，把 `EASYDL_CONFIG_DIR` 指向 agent 自己的私有持久目录。
+若上述环境变量均未设置，将直接失败（fail-closed），不会回退到当前工作目录。在 agent 沙箱/容器中，把 `EASYDL_CONFIG_DIR` 指向 agent 自己的私有持久目录。
 
 ## 抖音浏览器辅助 fallback
 
@@ -445,8 +451,8 @@ EASYDL_CONFIG_DIR > XDG_CONFIG_HOME/easydl > ~/.config/easydl
 - `platform.risk_control`：平台触发风控（如 B站 HTTP 412 / `-412` / `-352`），可引导 B站扫码登录或提供浏览器导出的 cookies 文件
 - `platform.no_streams`：内容可能已删除、受限或仅 App 可看；抖音可考虑浏览器辅助 fallback
 - `selection.quality_not_found` / `selection.part_out_of_range` / `selection.image_out_of_range`
-- `ffmpeg.not_found` / `ffmpeg.failed`
-- `douyin_cli.not_found` / `douyin_cli.failed` / `douyin_cli.timeout`
+- `ffmpeg.not_found` / `ffmpeg.failed` / `ffmpeg.timeout`
+- `douyin_cli.not_found` / `douyin_cli.failed` / `douyin_cli.timeout` / `douyin_cli.output_too_large` / `douyin_cli.invalid_argument`
 - `plan.expired` / `plan.secret_header`
 - `download.sources_exhausted`
 - `http.forbidden` / `http.unauthorized` / `http.rate_limited`

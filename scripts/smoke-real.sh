@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN="${EASYDL_BIN:-target/release/easydl}"
+DEFAULT_BIN="target/release/easydl"
+BIN="${EASYDL_BIN:-$DEFAULT_BIN}"
 MODE="${EASYDL_SMOKE_MODE:-inspect}"
 KEEP="${EASYDL_SMOKE_KEEP:-0}"
 
@@ -11,6 +12,10 @@ case "$MODE" in
 esac
 
 if [[ ! -x "$BIN" ]]; then
+  if [[ -n "${EASYDL_BIN:-}" ]]; then
+    echo "Configured EASYDL_BIN is missing or not executable: $BIN" >&2
+    exit 2
+  fi
   echo "Smoke binary not found; building locked release binary" >&2
   cargo build --release --locked
 fi
@@ -37,7 +42,7 @@ run_platform() {
   [[ -n "$input" ]] || return 0
   ran=$((ran + 1))
   echo "[$platform] inspect" >&2
-  "$BIN" "${common[@]+"${common[@]}"}" inspect "$input" --json > "$workspace/$platform-inspect.json"
+  "$BIN" "${common[@]+"${common[@]}"}" inspect --json -- "$input" > "$workspace/$platform-inspect.json"
   python3 - "$workspace/$platform-inspect.json" "$platform" <<'PY'
 import json, sys
 path, expected = sys.argv[1:]
@@ -49,7 +54,7 @@ PY
 
   if [[ "$MODE" = "plan" ]]; then
     echo "[$platform] plan" >&2
-    "$BIN" "${common[@]+"${common[@]}"}" plan "$input" > "$workspace/$platform-plan.json"
+    "$BIN" "${common[@]+"${common[@]}"}" plan -- "$input" > "$workspace/$platform-plan.json"
     python3 - "$workspace/$platform-plan.json" <<'PY'
 import json, sys
 value = json.load(open(sys.argv[1]))
@@ -62,9 +67,9 @@ PY
   elif [[ "$MODE" = "download" ]]; then
     echo "[$platform] download" >&2
     mkdir -p "$workspace/$platform-output"
-    "$BIN" "${common[@]+"${common[@]}"}" download "$input" \
+    "$BIN" "${common[@]+"${common[@]}"}" download \
       --output-dir "$workspace/$platform-output" \
-      --json > "$workspace/$platform-summary.json"
+      --json -- "$input" > "$workspace/$platform-summary.json"
     python3 - "$workspace/$platform-summary.json" <<'PY'
 import json, sys
 value = json.load(open(sys.argv[1]))

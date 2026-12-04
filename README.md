@@ -107,6 +107,20 @@ easydl execute --bilibili-auth logout --json
 
 poll/wait 输出只包含状态和已保存 Cookie 的名称，不回显 SESSDATA 或 Cookie 值。登录成功后 credential 写入本地 `auth.json`，Plan 中只出现 `bilibili:default` 引用。
 
+## 抖音开放 CLI 扫码登录（评论区原图）
+
+使用 `inspect/plan/download --comments` 时依赖本机 `douyin-open-cli`，同样通过 `execute` 管理登录态：
+
+```bash
+easydl execute --douyin-auth status --json
+easydl execute --douyin-auth create --json
+easydl execute --douyin-auth poll --json
+easydl execute --douyin-auth wait --json
+easydl execute --douyin-auth logout --json
+```
+
+可通过全局 `--douyin-cli PATH`、`EASYDL_DOUYIN_CLI` 或 `execute --config set --config-key douyin-cli --config-value <PATH>` 指定可执行文件路径。
+
 ## 配置
 
 执行配置优先级：
@@ -142,10 +156,11 @@ easydl execute --config get --json
 配置目录优先级：
 
 ```text
-EASYDL_CONFIG_DIR → XDG_CONFIG_HOME/easydl → ~/.config/easydl
+Unix:    EASYDL_CONFIG_DIR → XDG_CONFIG_HOME/easydl → ~/.config/easydl
+Windows: EASYDL_CONFIG_DIR → %APPDATA%\easydl → %LOCALAPPDATA%\easydl → %USERPROFILE%\.config\easydl
 ```
 
-`config.json`、`auth.json` 和二维码 PNG 使用原子替换。Unix 配置目录权限为 0700，私有文件为 0600；Windows 替换使用 `MoveFileExW` replace/write-through。
+如果所有目录环境变量均未设置，CLI 会显式失败而不会回退写入当前工作目录。`config.json`、`auth.json` 和二维码 PNG 使用带文件锁的原子替换。Unix 配置目录权限为 `0700`、私有文件为 `0600`（拒绝符号链接）；Windows 依赖当前用户配置文件目录的默认 ACL，替换使用 `MoveFileExW` replace/write-through。
 
 ## Cookie 与隐私
 
@@ -184,16 +199,9 @@ cargo test --locked --all-targets
 cargo build --release --locked
 ```
 
-四个平台 resolver/planner 测试会读取 `tests/fixtures/golden/*.json`，比较归一化后的 platform、media kind、quality、part 和 task/output 语义。Rust contract fixtures 位于 `tests/fixtures/v2/`：
+四个平台 resolver/planner 测试会读取 `tests/fixtures/golden/*.json`，比较归一化后的 platform、media kind、quality、part 和 task/output 语义。Rust contract fixtures 位于 `tests/fixtures/v2/`。
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --all-targets
-cargo build --release --locked
-```
-
-当前本机 release 二进制为 5,053,504 bytes（gzip 2,466,609 bytes），ffmpeg 不包含在内。
+ffmpeg 不打入主二进制。
 
 ## Release
 

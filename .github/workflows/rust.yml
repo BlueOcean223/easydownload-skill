@@ -48,3 +48,32 @@ jobs:
       - name: Rust tests
         run: cargo test --locked --all-targets
 
+  test-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-${{ matrix.os }}
+
+      - name: Rust tests
+        run: cargo test --locked --all-targets
+
+      - name: Smoke default config directory resolution
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset EASYDL_CONFIG_DIR
+          cargo run --locked -- execute --config get --json | grep -q '"outputDir"' || \
+            cargo run --locked -- execute --config get --json | grep -q '{}'
+
