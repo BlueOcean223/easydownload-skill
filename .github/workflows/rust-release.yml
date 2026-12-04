@@ -215,15 +215,75 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Build release notes
+        if: env.RELEASE_TAG != ''
+        env:
+          ARCHIVE_VERSION: ${{ env.ARCHIVE_VERSION }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["ARCHIVE_VERSION"]
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          compare_link = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              match = re.search(
+                  rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  text,
+                  re.M | re.S,
+              )
+              if match:
+                  body = match.group(1)
+                  body = re.sub(r"\n(?:\[[^\]]+\]:\s+https?://\S+\s*)+$", "", body)
+                  notes = body.strip()
+              link_match = re.search(
+                  rf"^\[{re.escape(version)}\]:\s+(\S+)\s*$",
+                  text,
+                  re.M,
+              )
+              if link_match:
+                  compare_link = link_match.group(1)
+
+          binaries_section = "\n".join([
+              "## Rust v0.2 binaries",
+              "",
+              "| Platform | File |",
+              "| --- | --- |",
+              "| macOS Apple Silicon | `easydl-darwin-arm64` |",
+              "| macOS Intel | `easydl-darwin-x64` |",
+              "| Linux x64, static musl | `easydl-linux-x64` |",
+              "| Linux arm64, static musl | `easydl-linux-arm64` |",
+              "| Windows x64 | `easydl-windows-x64.exe` |",
+              "",
+              "The zip/tar distribution also contains `README.md`, `SKILL.md`, checksums, and all binaries.",
+              "",
+              "`ffmpeg` is not bundled. Install it separately for Bilibili DASH mux tasks.",
+          ])
+
+          parts = []
+          if notes:
+              parts.append(notes)
+          parts.append(binaries_section)
+          if notes and compare_link:
+              parts.append(f"**Full Changelog**: {compare_link}")
+
+          pathlib.Path("release-notes.md").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"HAS_CHANGELOG={'true' if notes else 'false'}\n")
+          PY
+
       - name: Publish GitHub Release
         if: env.RELEASE_TAG != ''
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: easydownload-skill ${{ env.RELEASE_TAG }}
-          generate_release_notes: true
+          generate_release_notes: ${{ env.HAS_CHANGELOG != 'true' }}
           prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
           make_latest: ${{ !contains(env.RELEASE_TAG, '-') }}
+          body_path: release-notes.md
           files: |
             easydownload-skill-*.tar.gz
             easydownload-skill-*.zip
@@ -234,19 +294,5 @@ jobs:
             release/bin/easydl-linux-arm64
             release/bin/easydl-windows-x64.exe
             release/bin/checksums.txt
-          body: |
-            ## Rust v0.2 binaries
-
-            | Platform | File |
-            | --- | --- |
-            | macOS Apple Silicon | `easydl-darwin-arm64` |
-            | macOS Intel | `easydl-darwin-x64` |
-            | Linux x64, static musl | `easydl-linux-x64` |
-            | Linux arm64, static musl | `easydl-linux-arm64` |
-            | Windows x64 | `easydl-windows-x64.exe` |
-
-            The zip/tar distribution also contains `README.md`, `SKILL.md`, checksums, and all binaries.
-
-            `ffmpeg` is not bundled. Install it separately for Bilibili DASH mux tasks.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

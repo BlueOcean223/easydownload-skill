@@ -1,0 +1,4 @@
+# Keep contract fixtures and shell scripts on LF across platforms so SHA-256
+# checksum tests and bash syntax checks remain deterministic on Windows.
+tests/fixtures/** text eol=lf
+scripts/*.sh text eol=lf
