@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-04
+
 ### Added
 - **抖音评论区与楼中楼无水印原图抓取（基于 `douyin-open-cli`）**：
   - `inspect` / `plan` / `download` 新增 `--comments` 及其筛选参数（`--comment-mode top|smart|all`、`--author-only`、`--max-comment-pages`、`--max-reply-threads`），支持 5 并发扫描楼中楼回复、优先取 `origin_url` 无水印原图并自动忽略 `sticker` 表情包与带水印链接。
@@ -53,7 +55,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - 首个基于 Bun 的多平台媒体下载 CLI 与技能发布，支持小红书、抖音与 B 站基础解析下载。
 
-[Unreleased]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/BlueOcean223/easydownload-skill/releases/tag/v0.1.0
