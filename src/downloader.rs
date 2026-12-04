@@ -2,19 +2,24 @@ mod archive;
 mod ffmpeg;
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, hash_map::RandomState},
     ffi::OsString,
+    hash::BuildHasher,
+    net::IpAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::{
     Response, StatusCode,
     header::{
-        ACCEPT_RANGES, CONTENT_RANGE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_RANGE,
-        LAST_MODIFIED, LOCATION, RANGE,
+        ACCEPT, ACCEPT_RANGES, CONTENT_RANGE, COOKIE, ETAG, HeaderMap, HeaderName, HeaderValue,
+        IF_RANGE, LAST_MODIFIED, LOCATION, RANGE, REFERER, RETRY_AFTER, USER_AGENT,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -23,11 +28,13 @@ use time::OffsetDateTime;
 use tokio::{
     fs::{self, OpenOptions},
     io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
     time::sleep,
 };
-use url::Url;
+use url::{Host, Url};
 
 use crate::{
+    build_proxy,
     credentials::CredentialStore,
     domain::{
         ArchiveEntry, ArtifactRecord, DownloadEvent, DownloadEventKind, DownloadPlan,
@@ -35,11 +42,16 @@ use crate::{
         MuxTrackKind, SkipInfo, SkippedRecord,
     },
     errors::{AppError, Result},
+    private_fs, runtime_config,
 };
 
 const DEFAULT_RETRIES: usize = 3;
 const PROGRESS_INTERVAL_BYTES: u64 = 512 * 1024;
 const RESUME_METADATA_VERSION: u32 = 2;
+const MIN_CHUNK_SIZE: u64 = 4 * 1024;
+const MAX_CHUNKS: usize = 10_000;
+const MAX_GLOBAL_HTTP_TRANSFERS: usize = 64;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: &DownloadEvent);
@@ -119,18 +131,26 @@ struct DownloadExecutor {
     credentials: CredentialStore,
     sink: Arc<dyn EventSink>,
     seen_hashes: Arc<Mutex<HashSet<[u8; 32]>>>,
+    reserved_targets: Arc<Mutex<HashSet<String>>>,
+    http_permits: Arc<Semaphore>,
 }
 
 impl DownloadExecutor {
     fn new(options: ExecuteOptions, sink: Arc<dyn EventSink>) -> Result<Self> {
         if options.item_concurrency == 0
+            || options.item_concurrency > runtime_config::MAX_CONCURRENCY
             || options.chunk_concurrency == 0
-            || options.chunk_size == 0
+            || options.chunk_concurrency > runtime_config::MAX_CHUNK_CONCURRENCY
+            || options.chunk_size < MIN_CHUNK_SIZE
             || options.ffmpeg.as_os_str().is_empty()
         {
             return Err(AppError::new(
                 "config.invalid",
-                "concurrency, chunkConcurrency, chunkSize and ffmpeg must be configured",
+                format!(
+                    "concurrency (1..={}), chunkConcurrency (1..={}), chunkSize (>= {MIN_CHUNK_SIZE}) and ffmpeg must be configured",
+                    runtime_config::MAX_CONCURRENCY,
+                    runtime_config::MAX_CHUNK_CONCURRENCY,
+                ),
                 false,
             ));
         }
@@ -144,21 +164,25 @@ impl DownloadExecutor {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            let configured = reqwest::Proxy::all(proxy)
-                .map_err(|_| AppError::new("proxy.invalid", "invalid proxy URL", false))?;
-            builder = builder.proxy(configured);
+            builder = builder.proxy(build_proxy(proxy)?);
         }
         let client = builder
             .build()
             .map_err(|error| AppError::http_request(&error))?;
         let credentials =
             CredentialStore::new(options.config_dir.clone(), options.cookies_path.clone());
+        let max_transfers = options
+            .item_concurrency
+            .saturating_mul(options.chunk_concurrency)
+            .clamp(1, MAX_GLOBAL_HTTP_TRANSFERS);
         Ok(Self {
             options,
             client,
             credentials,
             sink,
             seen_hashes: Arc::new(Mutex::new(HashSet::new())),
+            reserved_targets: Arc::new(Mutex::new(HashSet::new())),
+            http_permits: Arc::new(Semaphore::new(max_transfers)),
         })
     }
 
@@ -177,6 +201,24 @@ impl DownloadExecutor {
                     &error,
                 )
             })?;
+
+        // Pre-hash existing file targets before spawning concurrent downloads so --dedupe
+        // deterministically deduplicates against pre-existing outputs.
+        if self.options.dedupe && self.options.collision == CollisionPolicy::Skip {
+            for task in &plan.tasks {
+                if let DownloadTask::File { output, .. } = task {
+                    let target = join_portable_path(&output_root, &output.relative_path);
+                    if let Ok(meta) = fs::symlink_metadata(&target).await
+                        && !meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && let Ok(digest) = sha256_file(&target).await
+                        && let Ok(mut seen) = self.seen_hashes.lock()
+                    {
+                        seen.insert(digest);
+                    }
+                }
+            }
+        }
 
         let futures = plan.tasks.into_iter().enumerate().map(|(index, task)| {
             let output_root = output_root.clone();
@@ -252,8 +294,8 @@ impl DownloadExecutor {
             )
             .await
         {
-            Ok(FileOutcome::Artifact(artifact)) => self.record_artifact(&mut outcome, artifact),
-            Ok(FileOutcome::Skipped(skipped)) => self.record_skipped(&mut outcome, skipped),
+            Ok(FileOutcome::Artifact { record, .. }) => self.record_artifact(&mut outcome, record),
+            Ok(FileOutcome::Skipped { record, .. }) => self.record_skipped(&mut outcome, record),
             Err(error) => self.record_failure(&mut outcome, id, error),
         }
         outcome
@@ -288,27 +330,36 @@ impl DownloadExecutor {
         output_root: &Path,
         outcome: &mut TaskOutcome,
     ) -> Result<()> {
-        let fingerprint = archive_fingerprint(task_id, relative_path, &entries)?;
-        let prepared = prepare_target(output_root, relative_path, self.options.collision).await?;
+        let logical_fp = archive_logical_fingerprint(task_id, relative_path, &entries)?;
+        let prepared = self
+            .prepare_target(output_root, relative_path, self.options.collision)
+            .await?;
         let target = match prepared {
             PreparedTarget::Ready(path) => path,
             PreparedTarget::Skipped(path) => {
                 let sidecar_path = append_suffix(&path, ".easydl.json");
-                if archive::partial_state_matches(&sidecar_path, task_id, &fingerprint).await? {
-                    path
-                } else {
-                    self.record_skipped(
-                        outcome,
-                        SkippedRecord {
-                            task_id: task_id.to_owned(),
-                            path: path.to_string_lossy().to_string(),
-                            reason: SkipInfo {
-                                code: "filesystem.exists".to_owned(),
-                                message: "file already exists".to_owned(),
+                match archive::inspect_partial_state(&sidecar_path, task_id, &logical_fp).await? {
+                    archive::PartialArchiveState::Matching => path,
+                    archive::PartialArchiveState::StalePartial => {
+                        // A partial sidecar marks the existing archive as incomplete; never
+                        // treat it as completed under Skip. Clear stale partial state and rebuild.
+                        let _ = remove_download_temp_state(&path).await;
+                        path
+                    }
+                    archive::PartialArchiveState::None => {
+                        self.record_skipped(
+                            outcome,
+                            SkippedRecord {
+                                task_id: task_id.to_owned(),
+                                path: path.to_string_lossy().to_string(),
+                                reason: SkipInfo {
+                                    code: "filesystem.exists".to_owned(),
+                                    message: "file already exists".to_owned(),
+                                },
                             },
-                        },
-                    );
-                    return Ok(());
+                        );
+                        return Ok(());
+                    }
                 }
             }
         };
@@ -323,18 +374,20 @@ impl DownloadExecutor {
         let futures = entries.into_iter().enumerate().map(|(index, entry)| {
             let parts_root = parts_root.clone();
             let entry_task_id = archive_entry_task_id(task_id, &entry.id);
-            let staging_path = format!("entry_{index:05}_{fingerprint}");
+            let entry_key = fingerprint(&(task_id, &entry.id, &entry.path))
+                .unwrap_or_else(|_| logical_fp.clone());
+            let staging_path =
+                format!("entry_{index:05}_{}", &entry_key[..16.min(entry_key.len())]);
             async move {
-                let result = self
-                    .process_file(
-                        &entry_task_id,
-                        &entry.sources,
-                        &staging_path,
-                        &parts_root,
-                        CollisionPolicy::Skip,
-                        false,
-                    )
-                    .await;
+                let result = Box::pin(self.process_file(
+                    &entry_task_id,
+                    &entry.sources,
+                    &staging_path,
+                    &parts_root,
+                    CollisionPolicy::Skip,
+                    false,
+                ))
+                .await;
                 (index, entry, entry_task_id, result)
             }
         });
@@ -350,32 +403,12 @@ impl DownloadExecutor {
         let mut archive_hashes = HashSet::<[u8; 32]>::new();
         for (_, entry, entry_task_id, result) in entry_outcomes {
             match result {
-                Ok(FileOutcome::Artifact(artifact)) => {
-                    let entry_path = PathBuf::from(artifact.path);
-                    if self.options.dedupe {
-                        let digest = sha256_file(&entry_path).await?;
-                        if !archive_hashes.insert(digest) {
-                            self.record_skipped(
-                                outcome,
-                                SkippedRecord {
-                                    task_id: entry_task_id,
-                                    path: entry.path,
-                                    reason: SkipInfo {
-                                        code: "download.duplicate_content".to_owned(),
-                                        message: "duplicate content skipped (sha256)".to_owned(),
-                                    },
-                                },
-                            );
-                            continue;
-                        }
-                    }
-                    files.push(archive::ArchiveFile {
-                        name: entry.path,
-                        path: entry_path,
-                    });
-                }
-                Ok(FileOutcome::Skipped(skipped)) => {
-                    let entry_path = PathBuf::from(skipped.path);
+                Ok(FileOutcome::Artifact {
+                    path: entry_path, ..
+                })
+                | Ok(FileOutcome::Skipped {
+                    path: entry_path, ..
+                }) => {
                     if self.options.dedupe {
                         let digest = sha256_file(&entry_path).await?;
                         if !archive_hashes.insert(digest) {
@@ -413,17 +446,19 @@ impl DownloadExecutor {
         }
 
         if files.is_empty() {
+            let _ = remove_dir_if_exists(&parts_dir).await;
             return Ok(());
         }
 
         let partial = !failed_entries.is_empty();
         if partial {
-            archive::mark_partial(&sidecar_path, task_id, &fingerprint, failed_entries).await?;
+            archive::mark_partial(&sidecar_path, task_id, &logical_fp, failed_entries).await?;
         }
         archive::write_zip_archive(&target, files).await?;
         if !partial {
-            remove_file_if_exists(&sidecar_path).await?;
-            remove_dir_if_exists(&parts_dir).await?;
+            // The final archive is already published; cleanup failures are best-effort.
+            let _ = remove_file_if_exists(&sidecar_path).await;
+            let _ = remove_dir_if_exists(&parts_dir).await;
         }
         self.record_artifact(
             outcome,
@@ -474,8 +509,9 @@ impl DownloadExecutor {
         output_root: &Path,
         outcome: &mut TaskOutcome,
     ) -> Result<()> {
-        let fingerprint = mux_fingerprint(task_id, relative_path, format, &tracks)?;
-        let prepared = prepare_target(output_root, relative_path, self.options.collision).await?;
+        let prepared = self
+            .prepare_target(output_root, relative_path, self.options.collision)
+            .await?;
         let target = match prepared {
             PreparedTarget::Ready(path) => path,
             PreparedTarget::Skipped(path) => {
@@ -505,18 +541,20 @@ impl DownloadExecutor {
         let futures = tracks.into_iter().enumerate().map(|(index, track)| {
             let parts_root = parts_root.clone();
             let track_task_id = mux_track_task_id(task_id, &track.id);
-            let staging_path = format!("track_{index:05}_{fingerprint}");
+            let track_key = fingerprint(&(task_id, relative_path, format, &track.id, track.kind))
+                .unwrap_or_else(|_| track.id.clone());
+            let staging_path =
+                format!("track_{index:05}_{}", &track_key[..16.min(track_key.len())]);
             async move {
-                let result = self
-                    .process_file(
-                        &track_task_id,
-                        &track.sources,
-                        &staging_path,
-                        &parts_root,
-                        CollisionPolicy::Skip,
-                        false,
-                    )
-                    .await;
+                let result = Box::pin(self.process_file(
+                    &track_task_id,
+                    &track.sources,
+                    &staging_path,
+                    &parts_root,
+                    CollisionPolicy::Skip,
+                    false,
+                ))
+                .await;
                 (index, track, track_task_id, result)
             }
         });
@@ -531,14 +569,12 @@ impl DownloadExecutor {
         let mut failed = false;
         for (_, track, track_task_id, result) in track_outcomes {
             match result {
-                Ok(FileOutcome::Artifact(artifact)) => inputs.push(ffmpeg::MuxInput {
-                    kind: track.kind,
-                    path: PathBuf::from(artifact.path),
-                }),
-                Ok(FileOutcome::Skipped(skipped)) => inputs.push(ffmpeg::MuxInput {
-                    kind: track.kind,
-                    path: PathBuf::from(skipped.path),
-                }),
+                Ok(FileOutcome::Artifact { path, .. }) | Ok(FileOutcome::Skipped { path, .. }) => {
+                    inputs.push(ffmpeg::MuxInput {
+                        kind: track.kind,
+                        path,
+                    });
+                }
                 Err(error) => {
                     failed = true;
                     self.record_failure(
@@ -562,8 +598,14 @@ impl DownloadExecutor {
             return Ok(());
         }
 
-        ffmpeg::mux(&self.options.ffmpeg, format, &target, inputs).await?;
-        remove_dir_if_exists(&parts_dir).await?;
+        let mux_timeout = self
+            .options
+            .timeout
+            .saturating_mul(20)
+            .max(ffmpeg::DEFAULT_MUX_TIMEOUT);
+        ffmpeg::mux(&self.options.ffmpeg, format, &target, inputs, mux_timeout).await?;
+        // Final muxed file is already atomically published; cleanup is best-effort.
+        let _ = remove_dir_if_exists(&parts_dir).await;
         self.record_artifact(
             outcome,
             ArtifactRecord {
@@ -614,7 +656,9 @@ impl DownloadExecutor {
         collision: CollisionPolicy,
         dedupe_file: bool,
     ) -> Result<FileOutcome> {
-        let prepared = prepare_target(output_root, relative_path, collision).await?;
+        let prepared = self
+            .prepare_target(output_root, relative_path, collision)
+            .await?;
         let target = match prepared {
             PreparedTarget::Ready(path) => path,
             PreparedTarget::Skipped(path) => {
@@ -624,14 +668,17 @@ impl DownloadExecutor {
                 {
                     seen.insert(digest);
                 }
-                return Ok(FileOutcome::Skipped(SkippedRecord {
-                    task_id: task_id.to_owned(),
-                    path: path.to_string_lossy().to_string(),
-                    reason: SkipInfo {
-                        code: "filesystem.exists".to_owned(),
-                        message: "file already exists".to_owned(),
+                return Ok(FileOutcome::Skipped {
+                    record: SkippedRecord {
+                        task_id: task_id.to_owned(),
+                        path: path.to_string_lossy().to_string(),
+                        reason: SkipInfo {
+                            code: "filesystem.exists".to_owned(),
+                            message: "file already exists".to_owned(),
+                        },
                     },
-                }));
+                    path,
+                });
             }
         };
 
@@ -656,12 +703,15 @@ impl DownloadExecutor {
             }
 
             let fingerprint = source_fingerprint(task_id, relative_path, source)?;
+            let logical_key = logical_source_key(task_id, relative_path, source)?;
+            let mut fatal_local_error = false;
             for attempt in 1..=DEFAULT_RETRIES {
                 match self
                     .download_source(
                         task_id,
                         source,
                         &fingerprint,
+                        &logical_key,
                         &part_path,
                         &parts_dir,
                         &concat_path,
@@ -670,6 +720,7 @@ impl DownloadExecutor {
                     .await
                 {
                     Ok(()) => {
+                        let mut inserted_digest = None;
                         if dedupe_file {
                             let digest = sha256_file(&part_path).await?;
                             let is_unique = self
@@ -682,40 +733,64 @@ impl DownloadExecutor {
                                 let _ = remove_file_if_exists(&sidecar_path).await;
                                 let _ = remove_file_if_exists(&concat_path).await;
                                 let _ = remove_dir_if_exists(&parts_dir).await;
-                                return Ok(FileOutcome::Skipped(SkippedRecord {
-                                    task_id: task_id.to_owned(),
-                                    path: target.to_string_lossy().to_string(),
-                                    reason: SkipInfo {
-                                        code: "download.duplicate_content".to_owned(),
-                                        message: "duplicate content skipped (sha256)".to_owned(),
+                                return Ok(FileOutcome::Skipped {
+                                    record: SkippedRecord {
+                                        task_id: task_id.to_owned(),
+                                        path: target.to_string_lossy().to_string(),
+                                        reason: SkipInfo {
+                                            code: "download.duplicate_content".to_owned(),
+                                            message: "duplicate content skipped (sha256)"
+                                                .to_owned(),
+                                        },
                                     },
-                                }));
+                                    path: target,
+                                });
                             }
+                            inserted_digest = Some(digest);
                         }
-                        fs::rename(&part_path, &target).await.map_err(|error| {
-                            AppError::filesystem("finalize download", &target, &error)
-                        })?;
+                        if let Err(error) = publish_file(&part_path, &target, collision).await {
+                            if let Some(digest) = inserted_digest
+                                && let Ok(mut seen) = self.seen_hashes.lock()
+                            {
+                                seen.remove(&digest);
+                            }
+                            return Err(error);
+                        }
                         // Stale internal state is harmless once the completed target exists. Do
                         // not turn a completed artifact into a failure solely because cleanup failed.
                         let _ = remove_file_if_exists(&sidecar_path).await;
                         let _ = remove_file_if_exists(&concat_path).await;
                         let _ = remove_dir_if_exists(&parts_dir).await;
-                        return Ok(FileOutcome::Artifact(ArtifactRecord {
-                            task_id: task_id.to_owned(),
-                            path: target.to_string_lossy().to_string(),
-                            partial: false,
-                        }));
+                        return Ok(FileOutcome::Artifact {
+                            record: ArtifactRecord {
+                                task_id: task_id.to_owned(),
+                                path: target.to_string_lossy().to_string(),
+                                partial: false,
+                            },
+                            path: target,
+                        });
                     }
                     Err(error) => {
+                        if error.info.code.starts_with("filesystem.")
+                            || error.info.code.starts_with("output.")
+                        {
+                            last_error = Some(error);
+                            fatal_local_error = true;
+                            break;
+                        }
                         let retry = error.info.retryable && attempt < DEFAULT_RETRIES;
+                        let delay = retry_backoff_delay(attempt, &error);
                         last_error = Some(error);
                         if retry {
-                            sleep(Duration::from_secs(attempt as u64)).await;
+                            sleep(delay).await;
                         } else {
                             break;
                         }
                     }
                 }
+            }
+            if fatal_local_error {
+                break;
             }
         }
 
@@ -728,6 +803,9 @@ impl DownloadExecutor {
         });
         if last.info.code.starts_with("auth.") {
             return Err(last.with_context("sourcesTried", sources.len()));
+        }
+        if last.info.code.starts_with("filesystem.") || last.info.code.starts_with("output.") {
+            return Err(last);
         }
         Err(AppError::new(
             "download.sources_exhausted",
@@ -743,6 +821,7 @@ impl DownloadExecutor {
         task_id: &str,
         source: &DownloadSource,
         fingerprint: &str,
+        logical_key: &str,
         part_path: &Path,
         parts_dir: &Path,
         concat_path: &Path,
@@ -762,6 +841,7 @@ impl DownloadExecutor {
                     task_id,
                     source,
                     fingerprint,
+                    logical_key,
                     part_path,
                     parts_dir,
                     concat_path,
@@ -789,6 +869,7 @@ impl DownloadExecutor {
                         task_id,
                         source,
                         fingerprint,
+                        logical_key,
                         part_path,
                         parts_dir,
                         concat_path,
@@ -813,6 +894,7 @@ impl DownloadExecutor {
                         task_id,
                         source,
                         fingerprint,
+                        logical_key,
                         part_path,
                         parts_dir,
                         concat_path,
@@ -823,38 +905,15 @@ impl DownloadExecutor {
             }
         };
 
-        let remote = match self.probe_source(source).await {
-            Ok(remote) => remote,
-            Err(_) => {
-                self.reset_partial_state(
-                    task_id,
-                    part_path,
-                    parts_dir,
-                    concat_path,
-                    sidecar_path,
-                    "resume.probe_failed",
-                    "could not validate the partial download; restarting safely",
-                )
-                .await?;
-                return self
-                    .start_new_transfer(
-                        task_id,
-                        source,
-                        fingerprint,
-                        part_path,
-                        parts_dir,
-                        concat_path,
-                        sidecar_path,
-                        None,
-                    )
-                    .await;
-            }
-        };
+        // Preserve existing partial data if probing fails due to transient network/5xx/429
+        // or auth errors; only reset when the server responds with an incompatible identity.
+        let remote = self.probe_source(source).await?;
 
         if let Err(reason) = validate_resume_identity(
             &metadata,
             task_id,
             fingerprint,
+            logical_key,
             &source.url,
             &remote,
             part_size,
@@ -874,6 +933,7 @@ impl DownloadExecutor {
                     task_id,
                     source,
                     fingerprint,
+                    logical_key,
                     part_path,
                     parts_dir,
                     concat_path,
@@ -902,6 +962,7 @@ impl DownloadExecutor {
                             task_id,
                             source,
                             fingerprint,
+                            logical_key,
                             part_path,
                             parts_dir,
                             concat_path,
@@ -930,27 +991,35 @@ impl DownloadExecutor {
                     )
                     .await?;
                     return self
-                        .download_fresh(task_id, source, fingerprint, part_path, sidecar_path)
+                        .download_fresh(
+                            task_id,
+                            source,
+                            fingerprint,
+                            logical_key,
+                            part_path,
+                            sidecar_path,
+                        )
                         .await;
                 }
-                self.download_resumed(
+                Box::pin(self.download_resumed(
                     task_id,
                     source,
                     fingerprint,
+                    logical_key,
                     part_path,
                     parts_dir,
                     concat_path,
                     sidecar_path,
                     part_size,
                     remote,
-                )
+                ))
                 .await
             }
             ResumeLayout::Multipart { chunk_size } => {
                 if part_size > 0 {
                     if part_size == total {
-                        remove_file_if_exists(concat_path).await?;
-                        remove_dir_if_exists(parts_dir).await?;
+                        let _ = remove_file_if_exists(concat_path).await;
+                        let _ = remove_dir_if_exists(parts_dir).await;
                         self.emit(DownloadEvent::new(DownloadEventKind::Progress {
                             task_id: task_id.to_owned(),
                             downloaded: total,
@@ -973,6 +1042,7 @@ impl DownloadExecutor {
                             task_id,
                             source,
                             fingerprint,
+                            logical_key,
                             part_path,
                             parts_dir,
                             concat_path,
@@ -981,7 +1051,10 @@ impl DownloadExecutor {
                         )
                         .await;
                 }
-                if !parts_present || chunk_size == 0 {
+                if !parts_present
+                    || chunk_size < MIN_CHUNK_SIZE
+                    || total.div_ceil(chunk_size) > MAX_CHUNKS as u64
+                {
                     self.reset_partial_state(
                         task_id,
                         part_path,
@@ -989,7 +1062,7 @@ impl DownloadExecutor {
                         concat_path,
                         sidecar_path,
                         "resume.layout_mismatch",
-                        "multipart download state is incomplete; restarting safely",
+                        "multipart download state is incomplete or invalid; restarting safely",
                     )
                     .await?;
                     return self
@@ -997,6 +1070,7 @@ impl DownloadExecutor {
                             task_id,
                             source,
                             fingerprint,
+                            logical_key,
                             part_path,
                             parts_dir,
                             concat_path,
@@ -1017,20 +1091,28 @@ impl DownloadExecutor {
                     )
                     .await?;
                     return self
-                        .download_fresh(task_id, source, fingerprint, part_path, sidecar_path)
+                        .download_fresh(
+                            task_id,
+                            source,
+                            fingerprint,
+                            logical_key,
+                            part_path,
+                            sidecar_path,
+                        )
                         .await;
                 }
-                self.download_multipart(
+                Box::pin(self.download_multipart(
                     task_id,
                     source,
                     fingerprint,
+                    logical_key,
                     part_path,
                     parts_dir,
                     concat_path,
                     sidecar_path,
                     remote,
                     chunk_size,
-                )
+                ))
                 .await
             }
         }
@@ -1042,6 +1124,7 @@ impl DownloadExecutor {
         task_id: &str,
         source: &DownloadSource,
         fingerprint: &str,
+        logical_key: &str,
         part_path: &Path,
         parts_dir: &Path,
         concat_path: &Path,
@@ -1050,31 +1133,43 @@ impl DownloadExecutor {
     ) -> Result<()> {
         let remote = match remote_hint {
             Some(remote) => Some(remote),
-            None if self.options.chunk_concurrency > 1 => self.probe_source(source).await.ok(),
+            None if self.options.chunk_concurrency > 1 => match self.probe_source(source).await {
+                Ok(remote) => Some(remote),
+                Err(error) if is_fatal_probe_error(&error) => return Err(error),
+                Err(_) => None,
+            },
             None => None,
         };
         if let Some(remote) = remote
             && should_use_multipart(&remote, &self.options)
         {
-            return self
-                .download_multipart(
-                    task_id,
-                    source,
-                    fingerprint,
-                    part_path,
-                    parts_dir,
-                    concat_path,
-                    sidecar_path,
-                    remote,
-                    self.options.chunk_size,
-                )
-                .await;
+            return Box::pin(self.download_multipart(
+                task_id,
+                source,
+                fingerprint,
+                logical_key,
+                part_path,
+                parts_dir,
+                concat_path,
+                sidecar_path,
+                remote,
+                self.options.chunk_size,
+            ))
+            .await;
         }
-        self.download_fresh(task_id, source, fingerprint, part_path, sidecar_path)
-            .await
+        self.download_fresh(
+            task_id,
+            source,
+            fingerprint,
+            logical_key,
+            part_path,
+            sidecar_path,
+        )
+        .await
     }
 
     async fn probe_source(&self, source: &DownloadSource) -> Result<RemoteIdentity> {
+        let _permit = self.acquire_http_permit().await?;
         let mut headers = build_headers(&source.headers)?;
         headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
         let response = self.send_source_request(source, headers).await?;
@@ -1095,11 +1190,10 @@ impl DownloadExecutor {
                     true,
                 ));
             }
-            return Ok(RemoteIdentity::from_response(
-                &response,
-                Some(range.total),
-                true,
-            ));
+            let identity = RemoteIdentity::from_response(&response, Some(range.total), true);
+            // Drain the 1-byte 206 probe body so HTTP/1.1 keep-alive connections can be reused.
+            let _ = response.bytes().await;
+            return Ok(identity);
         }
         if status == StatusCode::RANGE_NOT_SATISFIABLE && unsatisfied_total(&response) == Some(0) {
             return Ok(RemoteIdentity::from_response(&response, Some(0), true));
@@ -1108,7 +1202,7 @@ impl DownloadExecutor {
             let total = response.content_length();
             return Ok(RemoteIdentity::from_response(&response, total, false));
         }
-        Err(AppError::http_status(status))
+        Err(http_status_with_retry_after(&response))
     }
 
     async fn download_fresh(
@@ -1116,15 +1210,17 @@ impl DownloadExecutor {
         task_id: &str,
         source: &DownloadSource,
         fingerprint: &str,
+        logical_key: &str,
         part_path: &Path,
         sidecar_path: &Path,
     ) -> Result<()> {
+        let _permit = self.acquire_http_permit().await?;
         let response = self
             .send_source_request(source, build_headers(&source.headers)?)
             .await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(AppError::http_status(status));
+            return Err(http_status_with_retry_after(&response));
         }
 
         let identity = if status == StatusCode::PARTIAL_CONTENT {
@@ -1152,14 +1248,17 @@ impl DownloadExecutor {
             task_id,
             source,
             fingerprint,
+            logical_key,
             response,
             part_path,
             sidecar_path,
             0,
+            None,
             false,
             identity,
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1168,6 +1267,7 @@ impl DownloadExecutor {
         task_id: &str,
         source: &DownloadSource,
         fingerprint: &str,
+        logical_key: &str,
         part_path: &Path,
         parts_dir: &Path,
         concat_path: &Path,
@@ -1175,120 +1275,180 @@ impl DownloadExecutor {
         initial: u64,
         identity: RemoteIdentity,
     ) -> Result<()> {
-        let mut headers = build_headers(&source.headers)?;
-        let range_value = HeaderValue::from_str(&format!("bytes={initial}-")).map_err(|_| {
-            AppError::new(
-                "http.invalid_range",
-                "could not construct resume Range header",
-                false,
-            )
-        })?;
-        headers.insert(RANGE, range_value);
-        if let Some(if_range) = identity.if_range_value()
-            && let Ok(value) = HeaderValue::from_str(if_range)
-        {
-            headers.insert(IF_RANGE, value);
-        }
+        let mut offset = initial;
+        let expected_total = identity.total.expect("resumed download has total size");
+        self.emit(DownloadEvent::new(DownloadEventKind::Progress {
+            task_id: task_id.to_owned(),
+            downloaded: offset,
+            total: Some(expected_total),
+        }));
 
-        let response = self.send_source_request(source, headers).await?;
-        let status = response.status();
-        if status == StatusCode::OK {
-            self.reset_partial_state(
-                task_id,
-                part_path,
-                parts_dir,
-                concat_path,
-                sidecar_path,
-                "resume.server_restarted",
-                "remote server restarted the response; replacing the partial download",
-            )
-            .await?;
-            let fresh_identity = RemoteIdentity::from_response(
-                &response,
-                response.content_length(),
-                accepts_ranges(&response),
-            );
-            return self
-                .write_response(
+        while offset < expected_total {
+            let _permit = self.acquire_http_permit().await?;
+            let mut headers = build_headers(&source.headers)?;
+            let range_value = HeaderValue::from_str(&format!("bytes={offset}-")).map_err(|_| {
+                AppError::new(
+                    "http.invalid_range",
+                    "could not construct resume Range header",
+                    false,
+                )
+            })?;
+            headers.insert(RANGE, range_value);
+            if let Some(if_range) = identity.if_range_value()
+                && let Ok(value) = HeaderValue::from_str(if_range)
+            {
+                headers.insert(IF_RANGE, value);
+            }
+
+            let response = self.send_source_request(source, headers).await?;
+            let status = response.status();
+            if status == StatusCode::OK {
+                self.reset_partial_state(
+                    task_id,
+                    part_path,
+                    parts_dir,
+                    concat_path,
+                    sidecar_path,
+                    "resume.server_restarted",
+                    "remote server restarted the response; replacing the partial download",
+                )
+                .await?;
+                let fresh_identity = RemoteIdentity::from_response(
+                    &response,
+                    response.content_length(),
+                    accepts_ranges(&response),
+                );
+                self.write_response(
                     task_id,
                     source,
                     fingerprint,
+                    logical_key,
                     response,
                     part_path,
                     sidecar_path,
                     0,
+                    None,
                     false,
                     fresh_identity,
                 )
-                .await;
-        }
-        if status != StatusCode::PARTIAL_CONTENT {
-            return Err(AppError::http_status(status));
-        }
+                .await?;
+                return Ok(());
+            }
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                drop(_permit);
+                self.reset_partial_state(
+                    task_id,
+                    part_path,
+                    parts_dir,
+                    concat_path,
+                    sidecar_path,
+                    "resume.range_unsatisfiable",
+                    "remote server returned 416 Range Not Satisfiable; restarting safely",
+                )
+                .await?;
+                return self
+                    .download_fresh(
+                        task_id,
+                        source,
+                        fingerprint,
+                        logical_key,
+                        part_path,
+                        sidecar_path,
+                    )
+                    .await;
+            }
+            if status != StatusCode::PARTIAL_CONTENT {
+                return Err(http_status_with_retry_after(&response));
+            }
 
-        let range = content_range(&response).ok_or_else(|| {
-            AppError::new(
-                "http.invalid_content_range",
-                "resume response returned an invalid Content-Range",
-                true,
-            )
-        })?;
-        if range.start != initial || Some(range.total) != identity.total {
-            self.reset_partial_state(
-                task_id,
-                part_path,
-                parts_dir,
-                concat_path,
-                sidecar_path,
-                "resume.range_mismatch",
-                "resume response does not match the validated remote object",
-            )
-            .await?;
-            return self
-                .download_fresh(task_id, source, fingerprint, part_path, sidecar_path)
-                .await;
-        }
-        if header_text(response.headers(), ETAG)
-            .is_some_and(|etag| identity.etag.as_deref().is_some_and(|saved| saved != etag))
-            || header_text(response.headers(), LAST_MODIFIED).is_some_and(|last_modified| {
-                identity
-                    .last_modified
-                    .as_deref()
-                    .is_some_and(|saved| saved != last_modified)
-            })
-        {
-            self.reset_partial_state(
-                task_id,
-                part_path,
-                parts_dir,
-                concat_path,
-                sidecar_path,
-                "resume.identity_mismatch",
-                "resume response identity changed; restarting safely",
-            )
-            .await?;
-            return self
-                .download_fresh(task_id, source, fingerprint, part_path, sidecar_path)
-                .await;
-        }
+            let range = content_range(&response).ok_or_else(|| {
+                AppError::new(
+                    "http.invalid_content_range",
+                    "resume response returned an invalid Content-Range",
+                    true,
+                )
+            })?;
+            if range.start != offset || range.total != expected_total {
+                drop(_permit);
+                self.reset_partial_state(
+                    task_id,
+                    part_path,
+                    parts_dir,
+                    concat_path,
+                    sidecar_path,
+                    "resume.range_mismatch",
+                    "resume response does not match the validated remote object",
+                )
+                .await?;
+                return self
+                    .download_fresh(
+                        task_id,
+                        source,
+                        fingerprint,
+                        logical_key,
+                        part_path,
+                        sidecar_path,
+                    )
+                    .await;
+            }
+            if header_text(response.headers(), ETAG)
+                .is_some_and(|etag| identity.etag.as_deref().is_some_and(|saved| saved != etag))
+                || header_text(response.headers(), LAST_MODIFIED).is_some_and(|last_modified| {
+                    identity
+                        .last_modified
+                        .as_deref()
+                        .is_some_and(|saved| saved != last_modified)
+                })
+            {
+                drop(_permit);
+                self.reset_partial_state(
+                    task_id,
+                    part_path,
+                    parts_dir,
+                    concat_path,
+                    sidecar_path,
+                    "resume.identity_mismatch",
+                    "resume response identity changed; restarting safely",
+                )
+                .await?;
+                return self
+                    .download_fresh(
+                        task_id,
+                        source,
+                        fingerprint,
+                        logical_key,
+                        part_path,
+                        sidecar_path,
+                    )
+                    .await;
+            }
 
-        self.emit(DownloadEvent::new(DownloadEventKind::Progress {
-            task_id: task_id.to_owned(),
-            downloaded: initial,
-            total: identity.total,
-        }));
-        self.write_response(
-            task_id,
-            source,
-            fingerprint,
-            response,
-            part_path,
-            sidecar_path,
-            initial,
-            true,
-            identity,
-        )
-        .await
+            let segment_end_exclusive = range.end.saturating_add(1);
+            let written_to = self
+                .write_response(
+                    task_id,
+                    source,
+                    fingerprint,
+                    logical_key,
+                    response,
+                    part_path,
+                    sidecar_path,
+                    offset,
+                    Some(segment_end_exclusive),
+                    true,
+                    identity.clone(),
+                )
+                .await?;
+            if written_to <= offset {
+                return Err(AppError::new(
+                    "http.short_read",
+                    "resume segment made no progress",
+                    true,
+                ));
+            }
+            offset = written_to;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1297,13 +1457,15 @@ impl DownloadExecutor {
         task_id: &str,
         source: &DownloadSource,
         fingerprint: &str,
+        logical_key: &str,
         response: Response,
         part_path: &Path,
         sidecar_path: &Path,
         initial: u64,
+        segment_expected_end: Option<u64>,
         append: bool,
         identity: RemoteIdentity,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let parent = part_path.parent().ok_or_else(|| {
             AppError::new(
                 "output.unsafe_path",
@@ -1319,6 +1481,7 @@ impl DownloadExecutor {
             schema_version: RESUME_METADATA_VERSION,
             task_id: task_id.to_owned(),
             fingerprint: fingerprint.to_owned(),
+            logical_key: logical_key.to_owned(),
             source_url: source.url.clone(),
             total: identity.total,
             etag: identity.etag.clone(),
@@ -1354,16 +1517,31 @@ impl DownloadExecutor {
         }
 
         let total = identity.total;
+        let expected_end = segment_expected_end.or(total);
         let mut downloaded = initial;
         let mut last_emitted = initial;
         let mut next_progress = initial.saturating_add(PROGRESS_INTERVAL_BYTES);
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|error| AppError::http_request(&error))?;
+            let next_downloaded = downloaded.checked_add(chunk.len() as u64);
+            if next_downloaded.is_none()
+                || expected_end.is_some_and(|limit| next_downloaded.unwrap() > limit)
+            {
+                drop(file);
+                let _ = remove_file_if_exists(part_path).await;
+                let _ = remove_file_if_exists(sidecar_path).await;
+                return Err(AppError::new(
+                    "http.oversized_response",
+                    "remote server sent more bytes than declared",
+                    false,
+                )
+                .with_context("expected", expected_end.unwrap_or(0)));
+            }
             file.write_all(&chunk)
                 .await
                 .map_err(|error| AppError::filesystem("write partial file", part_path, &error))?;
-            downloaded += chunk.len() as u64;
+            downloaded = next_downloaded.unwrap();
             if downloaded >= next_progress || total.is_some_and(|value| downloaded == value) {
                 self.emit(DownloadEvent::new(DownloadEventKind::Progress {
                     task_id: task_id.to_owned(),
@@ -1381,16 +1559,16 @@ impl DownloadExecutor {
             .await
             .map_err(|error| AppError::filesystem("sync partial file", part_path, &error))?;
 
-        if let Some(total) = total
-            && downloaded != total
+        if let Some(expected) = expected_end
+            && downloaded != expected
         {
             return Err(AppError::new(
                 "http.short_read",
-                format!("short download: got {downloaded} of {total} bytes"),
+                format!("short download: got {downloaded} of {expected} bytes"),
                 true,
             )
             .with_context("downloaded", downloaded)
-            .with_context("total", total));
+            .with_context("total", expected));
         }
         if downloaded != last_emitted || (downloaded == 0 && last_emitted == 0) {
             self.emit(DownloadEvent::new(DownloadEventKind::Progress {
@@ -1399,7 +1577,7 @@ impl DownloadExecutor {
                 total,
             }));
         }
-        Ok(())
+        Ok(downloaded)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1408,6 +1586,7 @@ impl DownloadExecutor {
         task_id: &str,
         source: &DownloadSource,
         fingerprint: &str,
+        logical_key: &str,
         part_path: &Path,
         parts_dir: &Path,
         concat_path: &Path,
@@ -1422,10 +1601,31 @@ impl DownloadExecutor {
                 false,
             )
         })?;
-        let chunks = build_chunks(total, chunk_size);
+        let chunks = match build_chunks(total, chunk_size) {
+            Ok(chunks) => chunks,
+            Err(_) => {
+                return self
+                    .download_fresh(
+                        task_id,
+                        source,
+                        fingerprint,
+                        logical_key,
+                        part_path,
+                        sidecar_path,
+                    )
+                    .await;
+            }
+        };
         if chunks.len() <= 1 {
             return self
-                .download_fresh(task_id, source, fingerprint, part_path, sidecar_path)
+                .download_fresh(
+                    task_id,
+                    source,
+                    fingerprint,
+                    logical_key,
+                    part_path,
+                    sidecar_path,
+                )
                 .await;
         }
 
@@ -1435,6 +1635,7 @@ impl DownloadExecutor {
             schema_version: RESUME_METADATA_VERSION,
             task_id: task_id.to_owned(),
             fingerprint: fingerprint.to_owned(),
+            logical_key: logical_key.to_owned(),
             source_url: source.url.clone(),
             total: Some(total),
             etag: identity.etag.clone(),
@@ -1459,31 +1660,33 @@ impl DownloadExecutor {
             total: Some(total),
         }));
 
-        let progress = Arc::new(Mutex::new(completed));
-        let futures = pending.into_iter().map(|chunk| {
-            let progress = Arc::clone(&progress);
-            let identity = identity.clone();
-            async move {
-                self.download_chunk(source, parts_dir, chunk, &identity)
-                    .await?;
-                let mut downloaded = progress.lock().expect("multipart progress lock poisoned");
-                *downloaded += chunk.len();
-                self.emit(DownloadEvent::new(DownloadEventKind::Progress {
-                    task_id: task_id.to_owned(),
-                    downloaded: *downloaded,
-                    total: Some(total),
-                }));
-                Ok::<(), AppError>(())
-            }
-        });
-        let results: Vec<Result<()>> = stream::iter(futures)
-            .buffer_unordered(self.options.chunk_concurrency)
-            .collect()
+        let progress = Arc::new(AtomicU64::new(completed));
+        let batch_result = stream::iter(pending.into_iter().map(Ok::<Chunk, AppError>))
+            .try_for_each_concurrent(self.options.chunk_concurrency, |chunk| {
+                let progress = Arc::clone(&progress);
+                let identity = identity.clone();
+                async move {
+                    Box::pin(self.download_chunk_with_retries(source, parts_dir, chunk, &identity))
+                        .await?;
+                    let downloaded =
+                        progress.fetch_add(chunk.len(), Ordering::AcqRel) + chunk.len();
+                    self.emit(DownloadEvent::new(DownloadEventKind::Progress {
+                        task_id: task_id.to_owned(),
+                        downloaded,
+                        total: Some(total),
+                    }));
+                    Ok(())
+                }
+            })
             .await;
-        if let Some(error) = results.into_iter().find_map(std::result::Result::err) {
+
+        if let Err(error) = batch_result {
             if matches!(
                 error.info.code.as_str(),
-                "multipart.range_ignored" | "multipart.range_mismatch" | "resume.identity_mismatch"
+                "multipart.range_ignored"
+                    | "multipart.range_mismatch"
+                    | "resume.identity_mismatch"
+                    | "resume.range_unsatisfiable"
             ) {
                 self.reset_partial_state(
                     task_id,
@@ -1496,20 +1699,57 @@ impl DownloadExecutor {
                 )
                 .await?;
                 return self
-                    .download_fresh(task_id, source, fingerprint, part_path, sidecar_path)
+                    .download_fresh(
+                        task_id,
+                        source,
+                        fingerprint,
+                        logical_key,
+                        part_path,
+                        sidecar_path,
+                    )
                     .await;
             }
             return Err(error);
         }
 
         concatenate_chunks(part_path, concat_path, parts_dir, &chunks, total).await?;
-        remove_dir_if_exists(parts_dir).await?;
+        // Complete part file is now safely assembled; removing .parts is best-effort.
+        let _ = remove_dir_if_exists(parts_dir).await;
         self.emit(DownloadEvent::new(DownloadEventKind::Progress {
             task_id: task_id.to_owned(),
             downloaded: total,
             total: Some(total),
         }));
         Ok(())
+    }
+
+    async fn download_chunk_with_retries(
+        &self,
+        source: &DownloadSource,
+        parts_dir: &Path,
+        chunk: Chunk,
+        identity: &RemoteIdentity,
+    ) -> Result<()> {
+        let mut last_error = None;
+        for attempt in 1..=DEFAULT_RETRIES {
+            match self
+                .download_chunk(source, parts_dir, chunk, identity)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let retry = error.info.retryable && attempt < DEFAULT_RETRIES;
+                    let delay = retry_backoff_delay(attempt, &error);
+                    last_error = Some(error);
+                    if retry {
+                        sleep(delay).await;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_error.expect("chunk loop attempted at least once"))
     }
 
     async fn download_chunk(
@@ -1519,6 +1759,7 @@ impl DownloadExecutor {
         chunk: Chunk,
         identity: &RemoteIdentity,
     ) -> Result<()> {
+        let _permit = self.acquire_http_permit().await?;
         let mut headers = build_headers(&source.headers)?;
         headers.insert(
             RANGE,
@@ -1545,8 +1786,15 @@ impl DownloadExecutor {
                 false,
             ));
         }
+        if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+            return Err(AppError::new(
+                "resume.range_unsatisfiable",
+                "remote server returned 416 for multipart chunk",
+                false,
+            ));
+        }
         if response.status() != StatusCode::PARTIAL_CONTENT {
-            return Err(AppError::http_status(response.status()));
+            return Err(http_status_with_retry_after(&response));
         }
         let range = content_range(&response).ok_or_else(|| {
             AppError::new(
@@ -1585,43 +1833,73 @@ impl DownloadExecutor {
         let temporary = append_suffix(&path, ".tmp");
         remove_file_if_exists(&temporary).await?;
         remove_file_if_exists(&path).await?;
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)
-            .await
-            .map_err(|error| AppError::filesystem("open multipart chunk", &temporary, &error))?;
-        let mut written = 0_u64;
-        let mut body = response.bytes_stream();
-        while let Some(bytes) = body.next().await {
-            let bytes = bytes.map_err(|error| AppError::http_request(&error))?;
-            file.write_all(&bytes).await.map_err(|error| {
-                AppError::filesystem("write multipart chunk", &temporary, &error)
+        let chunk_result = async {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)
+                .await
+                .map_err(|error| {
+                    AppError::filesystem("open multipart chunk", &temporary, &error)
+                })?;
+            let mut written = 0_u64;
+            let expected = chunk.len();
+            let mut body = response.bytes_stream();
+            while let Some(bytes) = body.next().await {
+                let bytes = bytes.map_err(|error| AppError::http_request(&error))?;
+                let next_written = written.checked_add(bytes.len() as u64);
+                if next_written.is_none() || next_written.unwrap() > expected {
+                    return Err(AppError::new(
+                        "http.oversized_response",
+                        format!(
+                            "multipart chunk {} exceeded declared length of {expected} bytes",
+                            chunk.index
+                        ),
+                        false,
+                    ));
+                }
+                file.write_all(&bytes).await.map_err(|error| {
+                    AppError::filesystem("write multipart chunk", &temporary, &error)
+                })?;
+                written = next_written.unwrap();
+            }
+            file.flush().await.map_err(|error| {
+                AppError::filesystem("flush multipart chunk", &temporary, &error)
             })?;
-            written += bytes.len() as u64;
+            file.sync_data().await.map_err(|error| {
+                AppError::filesystem("sync multipart chunk", &temporary, &error)
+            })?;
+            drop(file);
+            if written != expected {
+                return Err(AppError::new(
+                    "http.short_read",
+                    format!(
+                        "multipart chunk {} was short: got {written} of {expected} bytes",
+                        chunk.index,
+                    ),
+                    true,
+                ));
+            }
+            private_fs::atomic_replace(&temporary, &path).await
         }
-        file.flush()
-            .await
-            .map_err(|error| AppError::filesystem("flush multipart chunk", &temporary, &error))?;
-        file.sync_data()
-            .await
-            .map_err(|error| AppError::filesystem("sync multipart chunk", &temporary, &error))?;
-        drop(file);
-        if written != chunk.len() {
-            return Err(AppError::new(
-                "http.short_read",
-                format!(
-                    "multipart chunk {} was short: got {written} of {} bytes",
-                    chunk.index,
-                    chunk.len()
-                ),
-                true,
-            ));
+        .await;
+        if chunk_result.is_err() {
+            let _ = remove_file_if_exists(&temporary).await;
         }
-        fs::rename(&temporary, &path)
+        chunk_result
+    }
+
+    async fn acquire_http_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.http_permits)
+            .acquire_owned()
             .await
-            .map_err(|error| AppError::filesystem("commit multipart chunk", &path, &error))?;
-        Ok(())
+            .map_err(|_| {
+                AppError::new(
+                    "internal.concurrency_closed",
+                    "HTTP concurrency limiter closed",
+                    false,
+                )
+            })
     }
 
     async fn send_source_request(
@@ -1630,10 +1908,17 @@ impl DownloadExecutor {
         headers: HeaderMap,
     ) -> Result<Response> {
         const MAX_REDIRECTS: usize = 10;
-        let mut url =
+        let initial_url =
             Url::parse(&source.url).map_err(|_| AppError::invalid_plan("invalid source URL"))?;
+        let initial_is_loopback = is_loopback_host(&initial_url);
+        let mut url = initial_url.clone();
         for redirect_count in 0..=MAX_REDIRECTS {
-            let mut request_headers = headers.clone();
+            let same_origin = url.origin() == initial_url.origin();
+            let mut request_headers = if same_origin {
+                headers.clone()
+            } else {
+                filter_cross_origin_headers(&headers)
+            };
             if let Some(auth_ref) = source.auth_ref.as_deref() {
                 let cookie = self
                     .credentials
@@ -1658,7 +1943,7 @@ impl DownloadExecutor {
                 .send()
                 .await
                 .map_err(|error| AppError::http_request(&error))?;
-            if !response.status().is_redirection() {
+            if !is_followed_redirect_status(response.status()) {
                 return Ok(response);
             }
             let Some(location) = response.headers().get(LOCATION) else {
@@ -1668,7 +1953,7 @@ impl DownloadExecutor {
                 return Err(AppError::new(
                     "http.redirect_limit",
                     "download source exceeded the redirect limit",
-                    true,
+                    false,
                 ));
             }
             let location = location.to_str().map_err(|_| {
@@ -1689,6 +1974,8 @@ impl DownloadExecutor {
                 || next.host_str().is_none()
                 || !next.username().is_empty()
                 || next.password().is_some()
+                || (url.scheme() == "https" && next.scheme() != "https")
+                || (!initial_is_loopback && is_restricted_redirect_host(&next))
             {
                 return Err(AppError::new(
                     "http.unsafe_redirect",
@@ -1736,6 +2023,126 @@ impl DownloadExecutor {
     fn emit(&self, event: DownloadEvent) {
         self.sink.emit(&event);
     }
+
+    async fn prepare_target(
+        &self,
+        output_root: &Path,
+        relative_path: &str,
+        collision: CollisionPolicy,
+    ) -> Result<PreparedTarget> {
+        let target = join_portable_path(output_root, relative_path);
+        let parent = target.parent().ok_or_else(|| {
+            AppError::new(
+                "output.unsafe_path",
+                "output relativePath has no parent directory",
+                false,
+            )
+        })?;
+        ensure_safe_parent(output_root, parent).await?;
+
+        let exists = match fs::symlink_metadata(&target).await {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(AppError::new(
+                        "output.symlink",
+                        "refusing to write through an output symlink",
+                        false,
+                    )
+                    .with_context("path", target.to_string_lossy().to_string()));
+                }
+                if !metadata.is_file() {
+                    return Err(AppError::new(
+                        "filesystem.not_file",
+                        "output target exists and is not a regular file",
+                        false,
+                    )
+                    .with_context("path", target.to_string_lossy().to_string()));
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(AppError::filesystem(
+                    "inspect output target",
+                    &target,
+                    &error,
+                ));
+            }
+        };
+
+        let already_reserved = !self.try_reserve_target(&target);
+        if exists || already_reserved {
+            match collision {
+                CollisionPolicy::Skip => return Ok(PreparedTarget::Skipped(target)),
+                CollisionPolicy::Overwrite => {
+                    // Never delete the completed target file upfront; only clear stale
+                    // temporary/resume state and atomically replace target after success.
+                    remove_download_temp_state(&target).await?;
+                    return Ok(PreparedTarget::Ready(target));
+                }
+                CollisionPolicy::Rename => {
+                    return Ok(PreparedTarget::Ready(
+                        self.allocate_renamed_target(&target).await?,
+                    ));
+                }
+            }
+        }
+        if collision == CollisionPolicy::Overwrite {
+            remove_download_temp_state(&target).await?;
+        }
+        Ok(PreparedTarget::Ready(target))
+    }
+
+    fn try_reserve_target(&self, path: &Path) -> bool {
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        self.reserved_targets
+            .lock()
+            .map(|mut reserved| reserved.insert(key))
+            .unwrap_or(true)
+    }
+
+    async fn allocate_renamed_target(&self, target: &Path) -> Result<PathBuf> {
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let filename = target
+            .file_name()
+            .and_then(|value| value.to_str())
+            .ok_or_else(|| {
+                AppError::new("output.invalid_filename", "invalid output filename", false)
+            })?;
+        let path = Path::new(filename);
+        let extension = path.extension().and_then(|value| value.to_str());
+        let stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or(filename);
+
+        for index in 1..10_000 {
+            let candidate_name = match extension {
+                Some(extension) => format!("{stem} ({index}).{extension}"),
+                None => format!("{stem} ({index})"),
+            };
+            let candidate = parent.join(candidate_name);
+            if !self.try_reserve_target(&candidate) {
+                continue;
+            }
+            match fs::symlink_metadata(&candidate).await {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                Ok(_) => continue,
+                Err(error) => {
+                    return Err(AppError::filesystem(
+                        "inspect renamed output target",
+                        &candidate,
+                        &error,
+                    ));
+                }
+            }
+        }
+        Err(AppError::new(
+            "output.name_exhausted",
+            "could not allocate a unique output filename",
+            false,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1744,6 +2151,8 @@ struct ResumeMetadata {
     schema_version: u32,
     task_id: String,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    logical_key: String,
     source_url: String,
     total: Option<u64>,
     etag: Option<String>,
@@ -1823,8 +2232,14 @@ struct TaskOutcome {
 }
 
 enum FileOutcome {
-    Artifact(ArtifactRecord),
-    Skipped(SkippedRecord),
+    Artifact {
+        record: ArtifactRecord,
+        path: PathBuf,
+    },
+    Skipped {
+        record: SkippedRecord,
+        path: PathBuf,
+    },
 }
 
 enum PreparedTarget {
@@ -1832,72 +2247,43 @@ enum PreparedTarget {
     Skipped(PathBuf),
 }
 
-async fn prepare_target(
-    output_root: &Path,
-    relative_path: &str,
-    collision: CollisionPolicy,
-) -> Result<PreparedTarget> {
-    let target = join_portable_path(output_root, relative_path);
-    let parent = target.parent().ok_or_else(|| {
-        AppError::new(
-            "output.unsafe_path",
-            "output relativePath has no parent directory",
-            false,
-        )
-    })?;
-    ensure_safe_parent(output_root, parent).await?;
-
-    match fs::symlink_metadata(&target).await {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(AppError::new(
-                    "output.symlink",
-                    "refusing to write through an output symlink",
-                    false,
-                )
-                .with_context("path", target.to_string_lossy().to_string()));
-            }
-            if !metadata.is_file() {
-                return Err(AppError::new(
-                    "filesystem.not_file",
-                    "output target exists and is not a regular file",
-                    false,
-                )
-                .with_context("path", target.to_string_lossy().to_string()));
-            }
-            match collision {
-                CollisionPolicy::Skip => return Ok(PreparedTarget::Skipped(target)),
-                CollisionPolicy::Overwrite => {}
-                CollisionPolicy::Rename => {
-                    return Ok(PreparedTarget::Ready(
-                        allocate_renamed_target(&target).await?,
-                    ));
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(AppError::filesystem(
-                "inspect output target",
-                &target,
-                &error,
-            ));
-        }
-    }
-    if collision == CollisionPolicy::Overwrite {
-        remove_download_state(&target).await?;
-    }
-    Ok(PreparedTarget::Ready(target))
-}
-
-async fn remove_download_state(target: &Path) -> Result<()> {
+async fn remove_download_temp_state(target: &Path) -> Result<()> {
     let part_path = append_suffix(target, ".part");
-    remove_file_if_exists(target).await?;
+    let sidecar_path = append_suffix(target, ".easydl.json");
     remove_file_if_exists(&part_path).await?;
     remove_file_if_exists(&append_suffix(&part_path, ".concat")).await?;
+    remove_file_if_exists(&append_suffix(&part_path, ".ziptmp")).await?;
     remove_dir_if_exists(&append_suffix(target, ".parts")).await?;
-    remove_file_if_exists(&append_suffix(target, ".easydl.json")).await?;
+    remove_file_if_exists(&sidecar_path).await?;
+    remove_file_if_exists(&append_suffix(&sidecar_path, ".tmp")).await?;
     Ok(())
+}
+
+async fn publish_file(part_path: &Path, target: &Path, collision: CollisionPolicy) -> Result<()> {
+    if collision == CollisionPolicy::Overwrite {
+        return private_fs::atomic_replace(part_path, target).await;
+    }
+    #[cfg(unix)]
+    {
+        match fs::hard_link(part_path, target).await {
+            Ok(()) => {
+                let _ = remove_file_if_exists(part_path).await;
+                return Ok(());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(AppError::new(
+                    "filesystem.exists",
+                    "output target was created concurrently before download finalized",
+                    false,
+                )
+                .with_context("path", target.to_string_lossy().to_string()));
+            }
+            Err(_) => {
+                // Fall back to atomic rename on filesystems that disallow hard links.
+            }
+        }
+    }
+    private_fs::atomic_replace(part_path, target).await
 }
 
 async fn ensure_safe_parent(output_root: &Path, parent: &Path) -> Result<()> {
@@ -1963,65 +2349,46 @@ fn validate_output_directory(path: &Path, metadata: &std::fs::Metadata) -> Resul
     Ok(())
 }
 
-async fn allocate_renamed_target(target: &Path) -> Result<PathBuf> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let filename = target
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| {
-            AppError::new("output.invalid_filename", "invalid output filename", false)
-        })?;
-    let path = Path::new(filename);
-    let extension = path.extension().and_then(|value| value.to_str());
-    let stem = path
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .unwrap_or(filename);
-
-    for index in 1..10_000 {
-        let candidate_name = match extension {
-            Some(extension) => format!("{stem} ({index}).{extension}"),
-            None => format!("{stem} ({index})"),
-        };
-        let candidate = parent.join(candidate_name);
-        match fs::symlink_metadata(&candidate).await {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
-            Err(error) => {
-                return Err(AppError::filesystem(
-                    "inspect renamed output target",
-                    &candidate,
-                    &error,
-                ));
-            }
-        }
-    }
-    Err(AppError::new(
-        "output.name_exhausted",
-        "could not allocate a unique output filename",
-        false,
-    ))
-}
-
 fn should_use_multipart(identity: &RemoteIdentity, options: &ExecuteOptions) -> bool {
     identity.supports_ranges
         && options.chunk_concurrency > 1
-        && identity
-            .total
-            .is_some_and(|total| total >= options.multipart_threshold && total > options.chunk_size)
+        && options.chunk_size >= MIN_CHUNK_SIZE
+        && identity.total.is_some_and(|total| {
+            total >= options.multipart_threshold
+                && total > options.chunk_size
+                && total.div_ceil(options.chunk_size) <= MAX_CHUNKS as u64
+        })
 }
 
-fn build_chunks(total: u64, chunk_size: u64) -> Vec<Chunk> {
-    let mut chunks = Vec::new();
+fn build_chunks(total: u64, chunk_size: u64) -> Result<Vec<Chunk>> {
+    if chunk_size < MIN_CHUNK_SIZE {
+        return Err(AppError::new(
+            "config.invalid",
+            format!("chunkSize must be at least {MIN_CHUNK_SIZE} bytes"),
+            false,
+        ));
+    }
+    let count = total.div_ceil(chunk_size);
+    if count > MAX_CHUNKS as u64 {
+        return Err(AppError::new(
+            "multipart.too_many_chunks",
+            format!("multipart download would require {count} chunks (maximum {MAX_CHUNKS})"),
+            false,
+        ));
+    }
+    let mut chunks = Vec::with_capacity(count as usize);
     let mut start = 0_u64;
     let mut index = 0_usize;
     while start < total {
         let end = start.saturating_add(chunk_size - 1).min(total - 1);
         chunks.push(Chunk { index, start, end });
+        if end == u64::MAX {
+            break;
+        }
         start = end + 1;
         index += 1;
     }
-    chunks
+    Ok(chunks)
 }
 
 fn chunk_path(parts_dir: &Path, chunk: Chunk) -> PathBuf {
@@ -2099,55 +2466,62 @@ async fn concatenate_chunks(
     total: u64,
 ) -> Result<()> {
     remove_file_if_exists(concat_path).await?;
-    let mut output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(concat_path)
-        .await
-        .map_err(|error| AppError::filesystem("open multipart concat file", concat_path, &error))?;
-    for chunk in chunks {
-        let path = chunk_path(parts_dir, *chunk);
-        let mut input = fs::File::open(&path)
+    let result = async {
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(concat_path)
             .await
-            .map_err(|error| AppError::filesystem("open multipart chunk", &path, &error))?;
-        let copied = tokio::io::copy(&mut input, &mut output)
-            .await
-            .map_err(|error| AppError::filesystem("concatenate multipart chunk", &path, &error))?;
-        if copied != chunk.len() {
+            .map_err(|error| {
+                AppError::filesystem("open multipart concat file", concat_path, &error)
+            })?;
+        for chunk in chunks {
+            let path = chunk_path(parts_dir, *chunk);
+            let mut input = fs::File::open(&path)
+                .await
+                .map_err(|error| AppError::filesystem("open multipart chunk", &path, &error))?;
+            let copied = tokio::io::copy(&mut input, &mut output)
+                .await
+                .map_err(|error| {
+                    AppError::filesystem("concatenate multipart chunk", &path, &error)
+                })?;
+            if copied != chunk.len() {
+                return Err(AppError::new(
+                    "multipart.concat_mismatch",
+                    "multipart chunk changed during concatenation",
+                    true,
+                ));
+            }
+        }
+        output.flush().await.map_err(|error| {
+            AppError::filesystem("flush multipart concat file", concat_path, &error)
+        })?;
+        output.sync_data().await.map_err(|error| {
+            AppError::filesystem("sync multipart concat file", concat_path, &error)
+        })?;
+        drop(output);
+        let size = inspect_partial_file(concat_path).await?;
+        if size != total {
             return Err(AppError::new(
                 "multipart.concat_mismatch",
-                "multipart chunk changed during concatenation",
+                format!("multipart concat size mismatch: got {size} of {total} bytes"),
                 true,
             ));
         }
+        private_fs::atomic_replace(concat_path, part_path).await
     }
-    output.flush().await.map_err(|error| {
-        AppError::filesystem("flush multipart concat file", concat_path, &error)
-    })?;
-    output
-        .sync_data()
-        .await
-        .map_err(|error| AppError::filesystem("sync multipart concat file", concat_path, &error))?;
-    drop(output);
-    let size = inspect_partial_file(concat_path).await?;
-    if size != total {
-        return Err(AppError::new(
-            "multipart.concat_mismatch",
-            format!("multipart concat size mismatch: got {size} of {total} bytes"),
-            true,
-        ));
+    .await;
+    if result.is_err() {
+        let _ = remove_file_if_exists(concat_path).await;
     }
-    remove_file_if_exists(part_path).await?;
-    fs::rename(concat_path, part_path)
-        .await
-        .map_err(|error| AppError::filesystem("commit multipart download", part_path, &error))?;
-    Ok(())
+    result
 }
 
 fn validate_resume_identity(
     metadata: &ResumeMetadata,
     task_id: &str,
     fingerprint: &str,
+    logical_key: &str,
     source_url: &str,
     remote: &RemoteIdentity,
     part_size: u64,
@@ -2158,42 +2532,63 @@ fn validate_resume_identity(
     };
     if metadata.schema_version != RESUME_METADATA_VERSION
         || metadata.task_id != task_id
-        || metadata.fingerprint != fingerprint
-        || metadata.source_url != source_url
         || metadata.total.is_none()
         || metadata.total != remote.total
-        || metadata.etag != remote.etag
-        || metadata.last_modified != remote.last_modified
         || remote.total.is_some_and(|total| part_size > total)
     {
         return Err(mismatch());
     }
-    Ok(())
+    // RFC 9110 §14.2: weak ETags cannot validate byte-range assembly.
+    if metadata.etag.as_deref().is_some_and(is_weak_etag)
+        || remote.etag.as_deref().is_some_and(is_weak_etag)
+    {
+        return Err(mismatch());
+    }
+    if metadata.etag != remote.etag || metadata.last_modified != remote.last_modified {
+        return Err(mismatch());
+    }
+    if metadata.fingerprint == fingerprint && metadata.source_url == source_url {
+        return Ok(());
+    }
+    // Allow resuming across refreshed signed CDN URLs when the logical asset matches
+    // and at least one strong remote validator (strong ETag or Last-Modified) matches.
+    let has_strong_validator = metadata
+        .etag
+        .as_deref()
+        .is_some_and(|etag| !is_weak_etag(etag))
+        || metadata.last_modified.is_some();
+    if !metadata.logical_key.is_empty()
+        && metadata.logical_key == logical_key
+        && has_strong_validator
+    {
+        return Ok(());
+    }
+    Err(mismatch())
+}
+
+fn is_weak_etag(etag: &str) -> bool {
+    let trimmed = etag.trim_start();
+    trimmed.starts_with("W/") || trimmed.starts_with("w/")
 }
 
 fn archive_entry_task_id(task_id: &str, entry_id: &str) -> String {
     format!("{task_id}:{entry_id}")
 }
 
-fn archive_fingerprint(
+fn archive_logical_fingerprint(
     task_id: &str,
     relative_path: &str,
     entries: &[ArchiveEntry],
 ) -> Result<String> {
-    fingerprint(&(task_id, relative_path, entries))
+    let logical_entries = entries
+        .iter()
+        .map(|entry| (&entry.id, &entry.path))
+        .collect::<Vec<_>>();
+    fingerprint(&(task_id, relative_path, logical_entries))
 }
 
 fn mux_track_task_id(task_id: &str, track_id: &str) -> String {
     format!("{task_id}:{track_id}")
-}
-
-fn mux_fingerprint(
-    task_id: &str,
-    relative_path: &str,
-    format: MuxFormat,
-    tracks: &[MuxTrack],
-) -> Result<String> {
-    fingerprint(&(task_id, relative_path, format, tracks))
 }
 
 fn source_fingerprint(
@@ -2202,6 +2597,14 @@ fn source_fingerprint(
     source: &DownloadSource,
 ) -> Result<String> {
     fingerprint(&(task_id, relative_path, source))
+}
+
+fn logical_source_key(
+    task_id: &str,
+    relative_path: &str,
+    source: &DownloadSource,
+) -> Result<String> {
+    fingerprint(&(task_id, relative_path, &source.auth_ref))
 }
 
 fn fingerprint(value: &impl Serialize) -> Result<String> {
@@ -2266,42 +2669,44 @@ async fn write_resume_metadata(path: &Path, metadata: &ResumeMetadata) -> Result
     })?;
     let temporary = append_suffix(path, ".tmp");
     remove_file_if_exists(&temporary).await?;
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(&temporary)
-        .await
-        .map_err(|error| AppError::filesystem("open resume metadata", &temporary, &error))?;
-    file.write_all(&bytes)
-        .await
-        .map_err(|error| AppError::filesystem("write resume metadata", &temporary, &error))?;
-    file.write_all(b"\n")
-        .await
-        .map_err(|error| AppError::filesystem("write resume metadata", &temporary, &error))?;
-    file.flush()
-        .await
-        .map_err(|error| AppError::filesystem("flush resume metadata", &temporary, &error))?;
-    file.sync_data()
-        .await
-        .map_err(|error| AppError::filesystem("sync resume metadata", &temporary, &error))?;
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+    let result = async {
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
+            .open(&temporary)
             .await
-            .map_err(|error| AppError::filesystem("secure resume metadata", &temporary, &error))?;
+            .map_err(|error| AppError::filesystem("open resume metadata", &temporary, &error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|error| {
+                    AppError::filesystem("secure resume metadata", &temporary, &error)
+                })?;
+        }
+        file.write_all(&bytes)
+            .await
+            .map_err(|error| AppError::filesystem("write resume metadata", &temporary, &error))?;
+        file.write_all(b"\n")
+            .await
+            .map_err(|error| AppError::filesystem("write resume metadata", &temporary, &error))?;
+        file.flush()
+            .await
+            .map_err(|error| AppError::filesystem("flush resume metadata", &temporary, &error))?;
+        file.sync_data()
+            .await
+            .map_err(|error| AppError::filesystem("sync resume metadata", &temporary, &error))?;
+        drop(file);
+        private_fs::atomic_replace(&temporary, path).await
     }
-    #[cfg(windows)]
-    remove_file_if_exists(path).await?;
-
-    fs::rename(&temporary, path)
-        .await
-        .map_err(|error| AppError::filesystem("commit resume metadata", path, &error))?;
-    Ok(())
+    .await;
+    if result.is_err() {
+        let _ = remove_file_if_exists(&temporary).await;
+    }
+    result
 }
 
 fn content_range(response: &Response) -> Option<ParsedContentRange> {
@@ -2309,7 +2714,11 @@ fn content_range(response: &Response) -> Option<ParsedContentRange> {
 }
 
 fn parse_content_range(value: &str) -> Option<ParsedContentRange> {
-    let value = value.trim().strip_prefix("bytes ")?;
+    let trimmed = value.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let value = trimmed[6..].trim_start();
     let (range, total) = value.split_once('/')?;
     if total == "*" {
         return None;
@@ -2326,7 +2735,122 @@ fn parse_content_range(value: &str) -> Option<ParsedContentRange> {
 
 fn unsatisfied_total(response: &Response) -> Option<u64> {
     let value = response.headers().get(CONTENT_RANGE)?.to_str().ok()?.trim();
-    value.strip_prefix("bytes */")?.parse().ok()
+    if value.len() < 8 || !value[..8].eq_ignore_ascii_case("bytes */") {
+        return None;
+    }
+    value[8..].trim().parse().ok()
+}
+
+fn is_followed_redirect_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+}
+
+fn filter_cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut filtered = HeaderMap::new();
+    for (name, value) in headers {
+        if *name == RANGE
+            || *name == IF_RANGE
+            || *name == USER_AGENT
+            || *name == ACCEPT
+            || *name == REFERER
+        {
+            filtered.append(name.clone(), value.clone());
+        }
+    }
+    filtered
+}
+
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn is_restricted_redirect_host(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.to_ascii_lowercase();
+            lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower == "metadata.google.internal"
+        }
+        Some(Host::Ipv4(ip)) => is_restricted_ip(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => is_restricted_ip(IpAddr::V6(ip)),
+        None => true,
+    }
+}
+
+fn is_restricted_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                // Carrier-grade NAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_restricted_ip(IpAddr::V4(mapped));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7 and link-local fe80::/10
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn is_fatal_probe_error(error: &AppError) -> bool {
+    error.info.code.starts_with("auth.")
+        || matches!(
+            error.info.code.as_str(),
+            "http.unauthorized"
+                | "http.forbidden"
+                | "http.not_found"
+                | "http.gone"
+                | "http.unsafe_redirect"
+                | "http.invalid_redirect"
+                | "http.redirect_limit"
+        )
+}
+
+fn http_status_with_retry_after(response: &Response) -> AppError {
+    let mut error = AppError::http_status(response.status());
+    if matches!(response.status().as_u16(), 429 | 503)
+        && let Some(seconds) = parse_retry_after_seconds(response.headers())
+    {
+        error = error.with_context("retryAfterSeconds", seconds);
+    }
+    error
+}
+
+fn parse_retry_after_seconds(headers: &HeaderMap) -> Option<u64> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
+    value.parse::<u64>().ok()
+}
+
+fn retry_backoff_delay(attempt: usize, error: &AppError) -> Duration {
+    if let Some(seconds) = error
+        .info
+        .context
+        .get("retryAfterSeconds")
+        .and_then(|value| value.as_u64())
+    {
+        return Duration::from_secs(seconds).min(MAX_RETRY_AFTER);
+    }
+    let shift = attempt.saturating_sub(1).min(4) as u32;
+    let base_ms = 250_u64.saturating_mul(1_u64 << shift);
+    let jitter_ms = RandomState::new().hash_one(attempt) % (base_ms / 2).max(1);
+    Duration::from_millis(base_ms + jitter_ms).min(MAX_RETRY_AFTER)
 }
 
 fn accepts_ranges(response: &Response) -> bool {
@@ -2402,7 +2926,7 @@ async fn sha256_file(path: &Path) -> Result<[u8; 32]> {
         .await
         .map_err(|error| AppError::filesystem("open file for dedupe", path, &error))?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let read = file
             .read(&mut buffer)

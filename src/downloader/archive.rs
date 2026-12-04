@@ -10,7 +10,10 @@ use time::OffsetDateTime;
 use tokio::{fs, io::AsyncWriteExt, task};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use crate::errors::{AppError, Result};
+use crate::{
+    errors::{AppError, Result},
+    private_fs,
+};
 
 const ARCHIVE_METADATA_VERSION: u32 = 2;
 
@@ -18,6 +21,13 @@ const ARCHIVE_METADATA_VERSION: u32 = 2;
 pub(super) struct ArchiveFile {
     pub name: String,
     pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PartialArchiveState {
+    None,
+    Matching,
+    StalePartial,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -31,13 +41,15 @@ struct ArchiveMetadata {
     updated_at: OffsetDateTime,
 }
 
-pub(super) async fn partial_state_matches(
+pub(super) async fn inspect_partial_state(
     path: &Path,
     task_id: &str,
     fingerprint: &str,
-) -> Result<bool> {
+) -> Result<PartialArchiveState> {
     match fs::symlink_metadata(path).await {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(PartialArchiveState::None);
+        }
         Err(error) => {
             return Err(AppError::filesystem(
                 "inspect archive metadata",
@@ -45,7 +57,7 @@ pub(super) async fn partial_state_matches(
                 &error,
             ));
         }
-        Ok(metadata) if metadata.file_type().is_symlink() => return Ok(false),
+        Ok(metadata) if metadata.file_type().is_symlink() => return Ok(PartialArchiveState::None),
         Ok(metadata) if !metadata.is_file() => {
             return Err(AppError::new(
                 "filesystem.invalid_state",
@@ -61,12 +73,16 @@ pub(super) async fn partial_state_matches(
         .map_err(|error| AppError::filesystem("read archive metadata", path, &error))?;
     let metadata: ArchiveMetadata = match serde_json::from_slice(&bytes) {
         Ok(metadata) => metadata,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(PartialArchiveState::None),
     };
-    Ok(metadata.schema_version == ARCHIVE_METADATA_VERSION
-        && metadata.task_id == task_id
-        && metadata.fingerprint == fingerprint
-        && !metadata.failed_entries.is_empty())
+    if metadata.schema_version != ARCHIVE_METADATA_VERSION || metadata.failed_entries.is_empty() {
+        return Ok(PartialArchiveState::None);
+    }
+    if metadata.task_id == task_id && metadata.fingerprint == fingerprint {
+        Ok(PartialArchiveState::Matching)
+    } else {
+        Ok(PartialArchiveState::StalePartial)
+    }
 }
 
 pub(super) async fn mark_partial(
@@ -92,42 +108,44 @@ pub(super) async fn mark_partial(
     let temporary = append_suffix(path, ".tmp");
     remove_file_if_exists(&temporary).await?;
 
-    let mut options = fs::OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options
-        .open(&temporary)
-        .await
-        .map_err(|error| AppError::filesystem("open archive metadata", &temporary, &error))?;
-    file.write_all(&bytes)
-        .await
-        .map_err(|error| AppError::filesystem("write archive metadata", &temporary, &error))?;
-    file.write_all(b"\n")
-        .await
-        .map_err(|error| AppError::filesystem("write archive metadata", &temporary, &error))?;
-    file.flush()
-        .await
-        .map_err(|error| AppError::filesystem("flush archive metadata", &temporary, &error))?;
-    file.sync_data()
-        .await
-        .map_err(|error| AppError::filesystem("sync archive metadata", &temporary, &error))?;
-    drop(file);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
+    let write_result = async {
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
+            .open(&temporary)
             .await
-            .map_err(|error| AppError::filesystem("secure archive metadata", &temporary, &error))?;
+            .map_err(|error| AppError::filesystem("open archive metadata", &temporary, &error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await
+                .map_err(|error| {
+                    AppError::filesystem("secure archive metadata", &temporary, &error)
+                })?;
+        }
+        file.write_all(&bytes)
+            .await
+            .map_err(|error| AppError::filesystem("write archive metadata", &temporary, &error))?;
+        file.write_all(b"\n")
+            .await
+            .map_err(|error| AppError::filesystem("write archive metadata", &temporary, &error))?;
+        file.flush()
+            .await
+            .map_err(|error| AppError::filesystem("flush archive metadata", &temporary, &error))?;
+        file.sync_data()
+            .await
+            .map_err(|error| AppError::filesystem("sync archive metadata", &temporary, &error))?;
+        drop(file);
+        private_fs::atomic_replace(&temporary, path).await
     }
-    #[cfg(windows)]
-    remove_file_if_exists(path).await?;
-
-    fs::rename(&temporary, path)
-        .await
-        .map_err(|error| AppError::filesystem("commit archive metadata", path, &error))?;
-    Ok(())
+    .await;
+    if write_result.is_err() {
+        let _ = remove_file_if_exists(&temporary).await;
+    }
+    write_result
 }
 
 pub(super) async fn write_zip_archive(target: &Path, entries: Vec<ArchiveFile>) -> Result<()> {
@@ -135,26 +153,27 @@ pub(super) async fn write_zip_archive(target: &Path, entries: Vec<ArchiveFile>) 
     let temporary = append_suffix(&part_path, ".ziptmp");
     remove_file_if_exists(&temporary).await?;
 
-    let temporary_for_writer = temporary.clone();
-    task::spawn_blocking(move || write_zip_sync(&temporary_for_writer, entries))
-        .await
-        .map_err(|error| {
-            AppError::new(
-                "archive.worker_failed",
-                format!("archive writer task failed: {error}"),
-                false,
-            )
-        })??;
+    let commit_result = async {
+        let temporary_for_writer = temporary.clone();
+        task::spawn_blocking(move || write_zip_sync(&temporary_for_writer, entries))
+            .await
+            .map_err(|error| {
+                AppError::new(
+                    "archive.worker_failed",
+                    format!("archive writer task failed: {error}"),
+                    false,
+                )
+            })??;
 
-    remove_file_if_exists(&part_path).await?;
-    fs::rename(&temporary, &part_path)
-        .await
-        .map_err(|error| AppError::filesystem("commit partial archive", &part_path, &error))?;
-    remove_file_if_exists(target).await?;
-    fs::rename(&part_path, target)
-        .await
-        .map_err(|error| AppError::filesystem("finalize archive", target, &error))?;
-    Ok(())
+        private_fs::atomic_replace(&temporary, &part_path).await?;
+        private_fs::atomic_replace(&part_path, target).await
+    }
+    .await;
+    if commit_result.is_err() {
+        let _ = remove_file_if_exists(&temporary).await;
+        let _ = remove_file_if_exists(&part_path).await;
+    }
+    commit_result
 }
 
 fn write_zip_sync(path: &Path, entries: Vec<ArchiveFile>) -> Result<()> {

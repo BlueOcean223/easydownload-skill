@@ -77,6 +77,25 @@ printf muxed > "$last"
             .any(|pair| pair == ["-movflags", "+faststart"])
     );
     assert!(args.windows(2).any(|pair| pair == ["-f", "mp4"]));
+    let input_positions = args
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| (*arg == "-i").then_some(idx))
+        .collect::<Vec<_>>();
+    assert_eq!(input_positions.len(), 2);
+    for pos in input_positions {
+        let before = &args[..pos];
+        assert!(
+            before
+                .windows(2)
+                .any(|pair| pair == ["-protocol_whitelist", "file"]),
+            "missing -protocol_whitelist file before -i: {args:?}"
+        );
+        assert!(
+            before.windows(2).any(|pair| pair[0] == "-format_whitelist"),
+            "missing -format_whitelist before -i: {args:?}"
+        );
+    }
     assert!(args.iter().all(|arg| !arg.starts_with("http://")));
 
     let skipped = execute_plan(

@@ -2,6 +2,7 @@ use std::{
     env, io,
     path::{Path, PathBuf},
     process::Stdio,
+    time::Duration,
 };
 
 use tokio::{
@@ -13,9 +14,13 @@ use tokio::{
 use crate::{
     domain::{MuxFormat, MuxTrackKind},
     errors::{AppError, Result},
+    private_fs,
 };
 
 const STDERR_LIMIT: usize = 8 * 1024;
+pub(super) const DEFAULT_MUX_TIMEOUT: Duration = Duration::from_secs(600);
+const ALLOWED_INPUT_FORMATS: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,aac,flac,mp3,ogg,mpegts,flv";
 
 #[derive(Debug)]
 pub(super) struct MuxInput {
@@ -38,146 +43,175 @@ pub(super) async fn mux(
     format: MuxFormat,
     target: &Path,
     inputs: Vec<MuxInput>,
+    timeout: Duration,
 ) -> Result<()> {
     let part_path = append_suffix(target, ".part");
     remove_file_if_exists(&part_path).await?;
-    for input in &inputs {
-        let metadata = fs::symlink_metadata(&input.path)
-            .await
-            .map_err(|error| AppError::filesystem("inspect mux track", &input.path, &error))?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(AppError::new(
-                "mux.invalid_track_state",
-                "mux track is not a regular file",
+    let mux_result = async {
+        for input in &inputs {
+            let metadata = fs::symlink_metadata(&input.path)
+                .await
+                .map_err(|error| AppError::filesystem("inspect mux track", &input.path, &error))?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(AppError::new(
+                    "mux.invalid_track_state",
+                    "mux track is not a regular file",
+                    false,
+                )
+                .with_context("path", input.path.to_string_lossy().to_string()));
+            }
+        }
+
+        let mut command = Command::new(ffmpeg);
+        command.arg("-hide_banner").arg("-nostdin").arg("-y");
+        for input in &inputs {
+            command
+                .arg("-protocol_whitelist")
+                .arg("file")
+                .arg("-format_whitelist")
+                .arg(ALLOWED_INPUT_FORMATS)
+                .arg("-i")
+                .arg(&input.path);
+        }
+        for (index, input) in inputs.iter().enumerate() {
+            let stream = match input.kind {
+                MuxTrackKind::Video => "v:0",
+                MuxTrackKind::Audio => "a:0",
+            };
+            command.arg("-map").arg(format!("{index}:{stream}"));
+        }
+        command.arg("-c").arg("copy");
+        if format == MuxFormat::Mp4 {
+            command.arg("-movflags").arg("+faststart");
+        }
+        command
+            .arg("-f")
+            .arg(format_name(format))
+            .arg(&part_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let mut child = command.spawn().map_err(|error| {
+            let code = if error.kind() == io::ErrorKind::NotFound {
+                "ffmpeg.not_found"
+            } else {
+                "ffmpeg.start_failed"
+            };
+            AppError::new(
+                code,
+                if error.kind() == io::ErrorKind::NotFound {
+                    "ffmpeg executable was not found"
+                } else {
+                    "failed to start ffmpeg"
+                },
                 false,
             )
-            .with_context("path", input.path.to_string_lossy().to_string()));
+            .with_context("path", ffmpeg.to_string_lossy().to_string())
+        })?;
+        let stderr = child.stderr.take();
+        let mut stderr_task = stderr.map(|stderr| tokio::spawn(collect_stderr(stderr)));
+
+        let wait_and_drain = async {
+            let status = child.wait().await.map_err(|error| {
+                AppError::new(
+                    "ffmpeg.wait_failed",
+                    "failed while waiting for ffmpeg",
+                    false,
+                )
+                .with_context("path", ffmpeg.to_string_lossy().to_string())
+                .with_context("detail", error.to_string())
+            })?;
+            let stderr = match stderr_task.take() {
+                Some(task) => task
+                    .await
+                    .map_err(|error| {
+                        AppError::new(
+                            "ffmpeg.stderr_failed",
+                            "failed while reading ffmpeg diagnostics",
+                            false,
+                        )
+                        .with_context("detail", error.to_string())
+                    })?
+                    .map_err(|error| {
+                        AppError::new(
+                            "ffmpeg.stderr_failed",
+                            "failed while reading ffmpeg diagnostics",
+                            false,
+                        )
+                        .with_context("detail", error.to_string())
+                    })?,
+                None => String::new(),
+            };
+            Ok::<_, AppError>((status, stderr))
+        };
+
+        let (status, stderr) = match tokio::time::timeout(timeout, wait_and_drain).await {
+            Ok(result) => result?,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(task) = stderr_task.take() {
+                    task.abort();
+                }
+                return Err(
+                    AppError::new("ffmpeg.timeout", "ffmpeg muxing timed out", true)
+                        .with_context("path", ffmpeg.to_string_lossy().to_string())
+                        .with_context("timeoutSeconds", timeout.as_secs()),
+                );
+            }
+        };
+
+        if !status.success() {
+            let mut error = AppError::new(
+                "ffmpeg.failed",
+                if stderr.is_empty() {
+                    "ffmpeg failed".to_owned()
+                } else {
+                    format!("ffmpeg failed: {stderr}")
+                },
+                false,
+            )
+            .with_context("path", ffmpeg.to_string_lossy().to_string());
+            if let Some(code) = status.code() {
+                error = error.with_context("exitCode", code);
+            }
+            #[cfg(unix)]
+            if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+                error = error.with_context("signal", signal);
+            }
+            return Err(error);
         }
-    }
 
-    let mut command = Command::new(ffmpeg);
-    command.arg("-hide_banner").arg("-nostdin").arg("-y");
-    for input in &inputs {
-        command.arg("-i").arg(&input.path);
-    }
-    for (index, input) in inputs.iter().enumerate() {
-        let stream = match input.kind {
-            MuxTrackKind::Video => "v:0",
-            MuxTrackKind::Audio => "a:0",
-        };
-        command.arg("-map").arg(format!("{index}:{stream}"));
-    }
-    command.arg("-c").arg("copy");
-    if format == MuxFormat::Mp4 {
-        command.arg("-movflags").arg("+faststart");
-    }
-    command
-        .arg("-f")
-        .arg(format_name(format))
-        .arg(&part_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let mut child = command.spawn().map_err(|error| {
-        let code = if error.kind() == io::ErrorKind::NotFound {
-            "ffmpeg.not_found"
-        } else {
-            "ffmpeg.start_failed"
-        };
-        AppError::new(
-            code,
-            if error.kind() == io::ErrorKind::NotFound {
-                "ffmpeg executable was not found"
-            } else {
-                "failed to start ffmpeg"
-            },
-            false,
-        )
-        .with_context("path", ffmpeg.to_string_lossy().to_string())
-    })?;
-    let stderr = child.stderr.take();
-    let stderr_task = stderr.map(|stderr| tokio::spawn(collect_stderr(stderr)));
-    let status = child.wait().await.map_err(|error| {
-        AppError::new(
-            "ffmpeg.wait_failed",
-            "failed while waiting for ffmpeg",
-            false,
-        )
-        .with_context("path", ffmpeg.to_string_lossy().to_string())
-        .with_context("detail", error.to_string())
-    })?;
-    let stderr = match stderr_task {
-        Some(task) => task
+        let metadata = fs::symlink_metadata(&part_path)
             .await
-            .map_err(|error| {
-                AppError::new(
-                    "ffmpeg.stderr_failed",
-                    "failed while reading ffmpeg diagnostics",
-                    false,
-                )
-                .with_context("detail", error.to_string())
-            })?
-            .map_err(|error| {
-                AppError::new(
-                    "ffmpeg.stderr_failed",
-                    "failed while reading ffmpeg diagnostics",
-                    false,
-                )
-                .with_context("detail", error.to_string())
-            })?,
-        None => String::new(),
-    };
-
-    if !status.success() {
-        let mut error = AppError::new(
-            "ffmpeg.failed",
-            if stderr.is_empty() {
-                "ffmpeg failed".to_owned()
-            } else {
-                format!("ffmpeg failed: {stderr}")
-            },
-            false,
-        )
-        .with_context("path", ffmpeg.to_string_lossy().to_string());
-        if let Some(code) = status.code() {
-            error = error.with_context("exitCode", code);
+            .map_err(|error| AppError::filesystem("inspect ffmpeg output", &part_path, &error))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(AppError::new(
+                "ffmpeg.output_missing",
+                "ffmpeg exited successfully but did not produce a regular output file",
+                false,
+            )
+            .with_context("path", part_path.to_string_lossy().to_string()));
         }
-        #[cfg(unix)]
-        if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-            error = error.with_context("signal", signal);
-        }
-        let _ = remove_file_if_exists(&part_path).await;
-        return Err(error);
-    }
+        let output = fs::File::open(&part_path)
+            .await
+            .map_err(|error| AppError::filesystem("open ffmpeg output", &part_path, &error))?;
+        output
+            .sync_data()
+            .await
+            .map_err(|error| AppError::filesystem("sync ffmpeg output", &part_path, &error))?;
+        drop(output);
 
-    let metadata = fs::symlink_metadata(&part_path)
-        .await
-        .map_err(|error| AppError::filesystem("inspect ffmpeg output", &part_path, &error))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        let _ = remove_file_if_exists(&part_path).await;
-        return Err(AppError::new(
-            "ffmpeg.output_missing",
-            "ffmpeg exited successfully but did not produce a regular output file",
-            false,
-        )
-        .with_context("path", part_path.to_string_lossy().to_string()));
+        private_fs::atomic_replace(&part_path, target).await
     }
-    let output = fs::File::open(&part_path)
-        .await
-        .map_err(|error| AppError::filesystem("open ffmpeg output", &part_path, &error))?;
-    output
-        .sync_data()
-        .await
-        .map_err(|error| AppError::filesystem("sync ffmpeg output", &part_path, &error))?;
-    drop(output);
+    .await;
 
-    remove_file_if_exists(target).await?;
-    fs::rename(&part_path, target)
-        .await
-        .map_err(|error| AppError::filesystem("finalize muxed output", target, &error))?;
-    Ok(())
+    if mux_result.is_err() {
+        let _ = remove_file_if_exists(&part_path).await;
+    }
+    mux_result
 }
 
 async fn collect_stderr(mut stderr: ChildStderr) -> io::Result<String> {
@@ -220,7 +254,7 @@ async fn remove_file_if_exists(path: &Path) -> Result<()> {
 
 async fn is_executable_present(ffmpeg: &Path) -> bool {
     if ffmpeg.components().count() > 1 {
-        return file_exists_with_pathext(ffmpeg, false).await;
+        return file_exists_with_pathext(ffmpeg, true).await;
     }
     let Some(path_env) = env::var_os("PATH") else {
         return false;
@@ -269,4 +303,74 @@ async fn is_usable_file(path: &Path, require_executable: bool) -> bool {
     }
     let _ = require_executable;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+
+    use super::{MuxInput, ensure_available, mux};
+    use crate::domain::{MuxFormat, MuxTrackKind};
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn times_out_stalled_ffmpeg_and_cleans_partial_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let fake = dir.path().join("slow-ffmpeg.sh");
+        tokio::fs::write(&fake, "#!/bin/sh\nsleep 10\n")
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700))
+            .await
+            .unwrap();
+
+        let video = dir.path().join("v.m4s");
+        let audio = dir.path().join("a.m4s");
+        tokio::fs::write(&video, b"v").await.unwrap();
+        tokio::fs::write(&audio, b"a").await.unwrap();
+
+        let target = dir.path().join("out.mp4");
+        let err = mux(
+            &fake,
+            MuxFormat::Mp4,
+            &target,
+            vec![
+                MuxInput {
+                    kind: MuxTrackKind::Video,
+                    path: video,
+                },
+                MuxInput {
+                    kind: MuxTrackKind::Audio,
+                    path: audio,
+                },
+            ],
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.info.code, "ffmpeg.timeout");
+        assert!(!target.exists());
+        assert!(!dir.path().join("out.mp4.part").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_non_executable_ffmpeg_path_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let non_exec = dir.path().join("ffmpeg-noexec");
+        tokio::fs::write(&non_exec, "#!/bin/sh\nexit 0\n")
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o600))
+            .await
+            .unwrap();
+        let err = ensure_available(&non_exec).await.unwrap_err();
+        assert_eq!(err.info.code, "ffmpeg.not_found");
+    }
 }

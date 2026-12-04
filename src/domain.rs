@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
 };
 
@@ -257,7 +257,7 @@ impl DownloadPlan {
         }
 
         let mut ids = HashSet::new();
-        let mut output_paths = Vec::<String>::new();
+        let mut output_paths = PathConflictIndex::default();
         for task in &self.tasks {
             let id = task.id().trim();
             if id.is_empty() {
@@ -268,15 +268,11 @@ impl DownloadPlan {
             }
             let output_path = &task.output().relative_path;
             validate_relative_path(output_path)?;
-            if let Some(existing) = output_paths
-                .iter()
-                .find(|existing| output_paths_conflict(existing, output_path))
-            {
+            if let Some(existing) = output_paths.insert_or_conflict(output_path) {
                 return Err(AppError::invalid_plan("task output paths must not overlap")
-                    .with_context("firstPath", existing.clone())
+                    .with_context("firstPath", existing)
                     .with_context("secondPath", output_path.clone()));
             }
-            output_paths.push(output_path.clone());
 
             match task {
                 DownloadTask::File { sources, .. } => {
@@ -289,7 +285,7 @@ impl DownloadPlan {
                         )));
                     }
                     let mut entry_ids = HashSet::new();
-                    let mut entry_paths = Vec::<String>::new();
+                    let mut entry_paths = PathConflictIndex::default();
                     for entry in entries {
                         let entry_id = entry.id.trim();
                         if entry_id.is_empty() {
@@ -303,18 +299,14 @@ impl DownloadPlan {
                             )));
                         }
                         validate_relative_path(&entry.path)?;
-                        if let Some(existing) = entry_paths
-                            .iter()
-                            .find(|existing| output_paths_conflict(existing, &entry.path))
-                        {
+                        if let Some(existing) = entry_paths.insert_or_conflict(&entry.path) {
                             return Err(AppError::invalid_plan(
                                 "archive entry paths must not overlap",
                             )
                             .with_context("taskId", id)
-                            .with_context("firstPath", existing.clone())
+                            .with_context("firstPath", existing)
                             .with_context("secondPath", entry.path.clone()));
                         }
-                        entry_paths.push(entry.path.clone());
                         validate_sources(&entry.sources, format!("archive entry {id}:{entry_id}"))?;
                     }
                 }
@@ -357,31 +349,60 @@ impl DownloadPlan {
     }
 }
 
-fn output_paths_conflict(first: &str, second: &str) -> bool {
-    const INTERNAL_SUFFIXES: &[&str] = &[
-        ".part",
-        ".parts",
-        ".easydl.json",
-        ".part.concat",
-        ".part.ziptmp",
-        ".easydl.json.tmp",
-    ];
+const INTERNAL_ARTIFACT_SUFFIXES: &[&str] = &[
+    ".part",
+    ".parts",
+    ".easydl.json",
+    ".part.concat",
+    ".part.ziptmp",
+    ".easydl.json.tmp",
+];
 
-    paths_overlap(first, second)
-        || INTERNAL_SUFFIXES.iter().any(|suffix| {
-            paths_overlap(&format!("{first}{suffix}"), second)
-                || paths_overlap(first, &format!("{second}{suffix}"))
-        })
+#[derive(Default)]
+struct PathConflictIndex {
+    // Maps case-folded path or internal artifact path -> original path that claimed it.
+    exact: HashMap<String, String>,
+    // Maps case-folded ancestor directory prefix -> original path beneath it.
+    ancestors: HashMap<String, String>,
 }
 
-fn paths_overlap(first: &str, second: &str) -> bool {
-    first == second
-        || first
-            .strip_prefix(second)
-            .is_some_and(|suffix| suffix.starts_with('/'))
-        || second
-            .strip_prefix(first)
-            .is_some_and(|suffix| suffix.starts_with('/'))
+impl PathConflictIndex {
+    fn insert_or_conflict(&mut self, original: &str) -> Option<String> {
+        let lower = original.to_ascii_lowercase();
+        let mut variants = Vec::with_capacity(1 + INTERNAL_ARTIFACT_SUFFIXES.len());
+        variants.push(lower.clone());
+        for suffix in INTERNAL_ARTIFACT_SUFFIXES {
+            variants.push(format!("{lower}{suffix}"));
+        }
+
+        for variant in &variants {
+            if let Some(existing) = self.exact.get(variant) {
+                return Some(existing.clone());
+            }
+            if let Some(existing) = self.ancestors.get(variant) {
+                return Some(existing.clone());
+            }
+            for ancestor in path_ancestors(variant) {
+                if let Some(existing) = self.exact.get(ancestor) {
+                    return Some(existing.clone());
+                }
+            }
+        }
+
+        for variant in variants {
+            for ancestor in path_ancestors(&variant) {
+                self.ancestors
+                    .entry(ancestor.to_owned())
+                    .or_insert_with(|| original.to_owned());
+            }
+            self.exact.insert(variant, original.to_owned());
+        }
+        None
+    }
+}
+
+fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(index, _)| &path[..index])
 }
 
 pub fn validate_relative_path(value: &str) -> Result<()> {
@@ -429,7 +450,9 @@ pub fn validate_relative_path(value: &str) -> Result<()> {
             )
             .with_context("path", value));
         }
-        if component.len() > 240
+        // Leave room for rename suffixes (" (9999)") and internal sidecars
+        // (".easydl.json.tmp") within the 255-byte filesystem NAME_MAX limit.
+        if component.len() > 225
             || component
                 .chars()
                 .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
@@ -530,7 +553,13 @@ fn is_sensitive_header(name: &str) -> bool {
 fn is_executor_owned_header(name: &str) -> bool {
     matches!(
         name,
-        "connection" | "content-length" | "host" | "if-range" | "range" | "transfer-encoding"
+        "accept-encoding"
+            | "connection"
+            | "content-length"
+            | "host"
+            | "if-range"
+            | "range"
+            | "transfer-encoding"
     )
 }
 
@@ -538,6 +567,7 @@ fn is_windows_reserved_name(component: &str) -> bool {
     let stem = component
         .split_once('.')
         .map_or(component, |(stem, _)| stem)
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (stem.len() == 4

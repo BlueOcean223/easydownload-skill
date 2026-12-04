@@ -156,6 +156,30 @@ async fn falls_back_to_sequential_when_server_ignores_chunk_ranges() {
     }));
 }
 
+#[tokio::test]
+async fn guards_against_absurd_content_range_total_without_oom() {
+    let body = fixture_body(16 * 1024);
+    let server = MultipartServer::start(body.clone()).await;
+    server.set_mode(ServerMode::AbsurdProbeTotal);
+    let output = tempdir().unwrap();
+
+    let summary = execute_plan(
+        file_plan(&server.url()),
+        multipart_options(output.path()),
+        Arc::new(|_: &DownloadEvent| {}),
+    )
+    .await
+    .unwrap();
+
+    assert!(summary.success);
+    assert_eq!(
+        tokio::fs::read(output.path().join("multipart.bin"))
+            .await
+            .unwrap(),
+        body
+    );
+}
+
 fn file_plan(url: &str) -> DownloadPlan {
     DownloadPlan {
         schema_version: SCHEMA_VERSION,
@@ -217,6 +241,7 @@ enum ServerMode {
     Normal,
     StallFrom(u64),
     IgnoreChunkRanges,
+    AbsurdProbeTotal,
 }
 
 #[derive(Clone)]
@@ -297,6 +322,16 @@ async fn large_file(State(state): State<MultipartState>, headers: HeaderMap) -> 
     };
     let (start, end) = parse_range(&range, body.len());
     if range == "bytes=0-0" {
+        if matches!(mode, ServerMode::AbsurdProbeTotal) {
+            return Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header("accept-ranges", "bytes")
+                .header("content-length", 1)
+                .header("content-range", "bytes 0-0/1000000000000000")
+                .header("etag", "\"multipart-v1\"")
+                .body(Body::from(body[0..=0].to_vec()))
+                .unwrap();
+        }
         return partial_response(&body, start, end, Body::from(body[start..=end].to_vec()));
     }
     if matches!(mode, ServerMode::IgnoreChunkRanges) {

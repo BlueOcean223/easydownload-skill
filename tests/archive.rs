@@ -121,6 +121,92 @@ async fn creates_partial_archive_and_resumes_missing_entries() {
 }
 
 #[tokio::test]
+async fn resumes_partial_archive_even_when_signed_urls_refresh() {
+    let server = ArchiveServer::start().await;
+    let output = tempdir().unwrap();
+
+    let first_plan = DownloadPlan {
+        schema_version: SCHEMA_VERSION,
+        created_at: OffsetDateTime::now_utc(),
+        expires_at: None,
+        source: PlanSource {
+            platform: "fixture".to_owned(),
+            media_id: "archive-refresh".to_owned(),
+        },
+        tasks: vec![DownloadTask::Archive {
+            id: "album".to_owned(),
+            entries: vec![
+                archive_entry("a", "a.txt", &format!("{}/a.txt?sig=old", server.base)),
+                archive_entry(
+                    "missing",
+                    "missing.txt",
+                    &format!("{}/missing.txt?sig=old", server.base),
+                ),
+            ],
+            output: OutputSpec {
+                relative_path: "album.zip".to_owned(),
+            },
+        }],
+    };
+    let partial = execute_plan(
+        first_plan,
+        options(output.path()),
+        Arc::new(|_: &DownloadEvent| {}),
+    )
+    .await
+    .unwrap();
+    assert!(!partial.success);
+    assert!(partial.artifacts[0].partial);
+
+    // Refresh signed query strings and make missing entry available.
+    server.enable_missing();
+    let refreshed_plan = DownloadPlan {
+        schema_version: SCHEMA_VERSION,
+        created_at: OffsetDateTime::now_utc(),
+        expires_at: None,
+        source: PlanSource {
+            platform: "fixture".to_owned(),
+            media_id: "archive-refresh".to_owned(),
+        },
+        tasks: vec![DownloadTask::Archive {
+            id: "album".to_owned(),
+            entries: vec![
+                archive_entry("a", "a.txt", &format!("{}/a.txt?sig=new", server.base)),
+                archive_entry(
+                    "missing",
+                    "missing.txt",
+                    &format!("{}/missing.txt?sig=new", server.base),
+                ),
+            ],
+            output: OutputSpec {
+                relative_path: "album.zip".to_owned(),
+            },
+        }],
+    };
+
+    let completed = execute_plan(
+        refreshed_plan,
+        options(output.path()),
+        Arc::new(|_: &DownloadEvent| {}),
+    )
+    .await
+    .unwrap();
+    assert!(completed.success);
+    assert!(completed.skipped.is_empty());
+    assert_eq!(completed.artifacts.len(), 1);
+    assert!(!completed.artifacts[0].partial);
+    assert_eq!(
+        read_archive(&output.path().join("album.zip")),
+        BTreeMap::from([
+            ("a.txt".to_owned(), b"aaa".to_vec()),
+            ("missing.txt".to_owned(), b"now-present".to_vec()),
+        ])
+    );
+    assert_eq!(server.hits("a.txt"), 1);
+    assert_eq!(server.hits("missing.txt"), 2);
+}
+
+#[tokio::test]
 async fn does_not_create_an_empty_archive_when_every_entry_fails() {
     let server = ArchiveServer::start().await;
     let output = tempdir().unwrap();
