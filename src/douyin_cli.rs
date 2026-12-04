@@ -3,10 +3,12 @@ use std::{
     env, io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use futures_util::{StreamExt, stream};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -28,7 +30,8 @@ const DEFAULT_MAX_REPLY_THREADS: usize = 200;
 const DEFAULT_ALL_MODE_MAX_REPLY_THREADS: usize = 500;
 const DEFAULT_REPLY_CONCURRENCY: usize = 5;
 const STDERR_LIMIT: usize = 16 * 1024;
-const STDOUT_LIMIT: usize = 32 * 1024 * 1024;
+const STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_DIAGNOSTIC_BYTES: usize = 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(45);
 
 const REPLY_PRIORITY_KEYWORDS: &[&str] = &[
@@ -164,6 +167,17 @@ pub struct DouyinCli {
 
 impl DouyinCli {
     pub async fn discover(configured: Option<&Path>, proxy: Option<String>) -> Result<Self> {
+        let proxy = match proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => {
+                let _ = crate::build_proxy(raw)?;
+                Some(raw.to_owned())
+            }
+            None => None,
+        };
         let binary = locate_douyin_cli(configured).await?;
         Ok(Self { binary, proxy })
     }
@@ -173,7 +187,8 @@ impl DouyinCli {
     }
 
     pub async fn status(&self) -> Result<DouyinLoginStatus> {
-        let payload = self.run_json(&["auth", "status"]).await?;
+        let payload = self.run_json_with_retry(&["auth", "status"]).await?;
+        ensure_ok(&payload, "check douyin auth status")?;
         let data = payload.get("data").and_then(Value::as_object);
         let logged_in = data
             .and_then(|d| d.get("logged_in"))
@@ -222,7 +237,9 @@ impl DouyinCli {
     }
 
     pub async fn create_session(&self) -> Result<DouyinQrSession> {
-        let payload = self.run_json(&["auth", "login", "--begin"]).await?;
+        let payload = self
+            .run_json_once(&["auth", "login", "--begin"], COMMAND_TIMEOUT)
+            .await?;
         ensure_ok(&payload, "start douyin QR login")?;
         let data = payload
             .get("data")
@@ -251,7 +268,13 @@ impl DouyinCli {
     }
 
     pub async fn poll_session(&self) -> Result<DouyinAuthPollResult> {
-        let payload = self.run_json(&["auth", "login", "--complete"]).await?;
+        self.poll_session_with_timeout(COMMAND_TIMEOUT).await
+    }
+
+    async fn poll_session_with_timeout(&self, timeout: Duration) -> Result<DouyinAuthPollResult> {
+        let payload = self
+            .run_json_once(&["auth", "login", "--complete"], timeout)
+            .await?;
         if !payload.get("ok").and_then(Value::as_bool).unwrap_or(false) {
             let err_code = payload
                 .get("error")
@@ -305,8 +328,15 @@ impl DouyinCli {
         timeout: Duration,
     ) -> Result<DouyinAuthPollResult> {
         let started = Instant::now();
+        let interval = if interval.is_zero() {
+            Duration::from_millis(50)
+        } else {
+            interval
+        };
         loop {
-            let result = self.poll_session().await?;
+            let remaining = timeout.saturating_sub(started.elapsed());
+            let poll_timeout = COMMAND_TIMEOUT.min(remaining.max(Duration::from_millis(100)));
+            let result = self.poll_session_with_timeout(poll_timeout).await?;
             if result.logged_in {
                 return Ok(result);
             }
@@ -330,7 +360,9 @@ impl DouyinCli {
     }
 
     pub async fn logout(&self) -> Result<DouyinLogoutResult> {
-        let payload = self.run_json(&["auth", "logout"]).await?;
+        let payload = self
+            .run_json_once(&["auth", "logout"], COMMAND_TIMEOUT)
+            .await?;
         ensure_ok(&payload, "douyin logout")?;
         Ok(DouyinLogoutResult {
             platform: "douyin".to_owned(),
@@ -340,8 +372,9 @@ impl DouyinCli {
     }
 
     pub async fn video_meta(&self, aweme_id: &str) -> Result<DouyinVideoMeta> {
+        let aweme_id = validate_numeric_id(aweme_id, "video-id")?;
         let payload = self
-            .run_json(&["video", "get", "--video-id", aweme_id])
+            .run_json_with_retry(&["video", "get", "--video-id", aweme_id])
             .await?;
         ensure_ok(&payload, "fetch douyin video metadata")?;
         let Some(video_info) = payload
@@ -389,6 +422,7 @@ impl DouyinCli {
         fallback_author_name: Option<&str>,
         options: &CommentScanOptions,
     ) -> Result<CommentScanOutcome> {
+        let aweme_id = validate_numeric_id(aweme_id, "video-id")?;
         let auth_status = self.status().await?;
         if !auth_status.comments_ready {
             return Ok(CommentScanOutcome {
@@ -405,7 +439,24 @@ impl DouyinCli {
             });
         }
 
-        let video_meta = self.video_meta(aweme_id).await.unwrap_or_default();
+        let mut warnings = Vec::<String>::new();
+        let video_meta = match self.video_meta(aweme_id).await {
+            Ok(meta) => meta,
+            Err(_) => {
+                if options.author_only
+                    && fallback_author_name
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .is_none()
+                {
+                    warnings.push(
+                        "failed to fetch video author metadata; --author-only matching may omit author comments"
+                            .to_owned(),
+                    );
+                }
+                DouyinVideoMeta::default()
+            }
+        };
         let author_open_uid = video_meta.author_open_uid.clone();
 
         let max_pages = options.max_pages.max(1);
@@ -413,7 +464,6 @@ impl DouyinCli {
         let mut top_comments = Vec::<RawComment>::new();
         let mut seen_cids = HashSet::<String>::new();
         let mut total_comments = video_meta.comment_count.unwrap_or(0);
-        let mut warnings = Vec::<String>::new();
         let mut hit_page_limit = false;
 
         for page in 0..max_pages {
@@ -448,7 +498,14 @@ impl DouyinCli {
                     top_comments.push(comment);
                 }
             }
-            let next_cursor = response.cursor.to_string();
+            let Some(next_cursor) = response
+                .cursor
+                .as_deref()
+                .and_then(|value| validate_page_token(value).ok())
+                .map(str::to_owned)
+            else {
+                break;
+            };
             if !response.has_more || page_count == 0 || next_cursor == cursor {
                 break;
             }
@@ -593,9 +650,11 @@ impl DouyinCli {
         page_size: usize,
         cursor: &str,
     ) -> Result<CommentPage> {
+        let aweme_id = validate_numeric_id(aweme_id, "video-id")?;
+        let cursor = validate_page_token(cursor)?;
         let size_str = page_size.to_string();
         let payload = self
-            .run_json(&[
+            .run_json_with_retry(&[
                 "comment",
                 "list",
                 "--video-id",
@@ -610,13 +669,15 @@ impl DouyinCli {
     }
 
     async fn fetch_all_replies(&self, aweme_id: &str, comment_id: &str) -> Result<Vec<RawComment>> {
+        let aweme_id = validate_numeric_id(aweme_id, "video-id")?;
+        let comment_id = validate_numeric_id(comment_id, "comment-id")?;
         let mut cursor = "0".to_owned();
         let mut replies = Vec::new();
         let mut seen = HashSet::new();
         for _ in 0..10 {
             let size_str = DEFAULT_PAGE_SIZE.to_string();
             let payload = self
-                .run_json(&[
+                .run_json_with_retry(&[
                     "comment",
                     "reply-list",
                     "--video-id",
@@ -636,7 +697,14 @@ impl DouyinCli {
                     replies.push(reply);
                 }
             }
-            let next_cursor = page.cursor.to_string();
+            let Some(next_cursor) = page
+                .cursor
+                .as_deref()
+                .and_then(|value| validate_page_token(value).ok())
+                .map(str::to_owned)
+            else {
+                break;
+            };
             if !page.has_more || count == 0 || next_cursor == cursor {
                 break;
             }
@@ -645,11 +713,11 @@ impl DouyinCli {
         Ok(replies)
     }
 
-    async fn run_json(&self, args: &[&str]) -> Result<Value> {
+    async fn run_json_with_retry(&self, args: &[&str]) -> Result<Value> {
         let mut last_payload: Option<Value> = None;
         let mut last_err: Option<AppError> = None;
         for attempt in 0..3 {
-            match self.run_json_once(args).await {
+            match self.run_json_once(args, COMMAND_TIMEOUT).await {
                 Ok(payload) => {
                     if is_transient_cli_payload(&payload) && attempt < 2 {
                         last_payload = Some(payload);
@@ -676,7 +744,7 @@ impl DouyinCli {
         }))
     }
 
-    async fn run_json_once(&self, args: &[&str]) -> Result<Value> {
+    async fn run_json_once(&self, args: &[&str], timeout: Duration) -> Result<Value> {
         let mut command = Command::new(&self.binary);
         command
             .args(args)
@@ -722,38 +790,62 @@ impl DouyinCli {
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let stdout_task = stdout.map(|mut reader| {
+        let mut stdout_task = stdout.map(|mut reader| {
             tokio::spawn(async move {
                 let mut buf = Vec::new();
-                let mut chunk = [0_u8; 8192];
+                let mut chunk = vec![0_u8; 8192];
                 loop {
-                    let read = reader.read(&mut chunk).await?;
+                    let read = reader.read(&mut chunk).await.map_err(StdoutReadError::Io)?;
                     if read == 0 {
                         break;
                     }
-                    if buf.len() + read > STDOUT_LIMIT {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "douyin-open-cli stdout exceeded size limit",
-                        ));
+                    if buf.len().saturating_add(read) > STDOUT_LIMIT {
+                        return Err(StdoutReadError::TooLarge);
                     }
                     buf.extend_from_slice(&chunk[..read]);
                 }
-                Ok::<_, io::Error>(String::from_utf8_lossy(&buf).into_owned())
+                Ok::<_, StdoutReadError>(String::from_utf8_lossy(&buf).into_owned())
             })
         });
-        let stderr_task = stderr.map(|stderr| tokio::spawn(collect_stderr(stderr)));
+        let mut stderr_task = stderr.map(|stderr| tokio::spawn(collect_stderr(stderr)));
 
-        let status = tokio::time::timeout(COMMAND_TIMEOUT, child.wait())
-            .await
-            .map_err(|_| {
-                AppError::new(
-                    "douyin_cli.timeout",
-                    "douyin-open-cli command timed out",
-                    true,
-                )
-            })?
-            .map_err(|error| {
+        let wait_result = tokio::time::timeout(timeout, async {
+            let stdout_text = match stdout_task.as_mut() {
+                Some(task) => match task.await {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(StdoutReadError::TooLarge)) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(AppError::new(
+                            "douyin_cli.output_too_large",
+                            "douyin-open-cli stdout exceeded size limit",
+                            false,
+                        ));
+                    }
+                    Ok(Err(StdoutReadError::Io(error))) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(AppError::new(
+                            "douyin_cli.io_failed",
+                            format!("failed reading douyin-open-cli stdout: {error}"),
+                            false,
+                        ));
+                    }
+                    Err(error) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(AppError::new(
+                            "douyin_cli.io_failed",
+                            format!("failed reading douyin-open-cli stdout: {error}"),
+                            false,
+                        ));
+                    }
+                },
+                None => String::new(),
+            };
+            stdout_task = None;
+
+            let status = child.wait().await.map_err(|error| {
                 AppError::new(
                     "douyin_cli.wait_failed",
                     format!("failed while waiting for douyin-open-cli: {error}"),
@@ -761,32 +853,41 @@ impl DouyinCli {
                 )
             })?;
 
-        let stdout_text = match stdout_task {
-            Some(task) => task
-                .await
-                .map_err(|error| {
-                    AppError::new(
-                        "douyin_cli.io_failed",
-                        format!("failed reading douyin-open-cli stdout: {error}"),
-                        false,
-                    )
-                })?
-                .map_err(|error| {
-                    AppError::new(
-                        "douyin_cli.io_failed",
-                        format!("failed reading douyin-open-cli stdout: {error}"),
-                        false,
-                    )
-                })?,
-            None => String::new(),
-        };
-        let stderr_text = match stderr_task {
-            Some(task) => task
-                .await
-                .ok()
-                .and_then(std::result::Result::ok)
-                .unwrap_or_default(),
-            None => String::new(),
+            let stderr_text = match stderr_task.take() {
+                Some(task) => task
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok)
+                    .unwrap_or_default(),
+                None => String::new(),
+            };
+            Ok((status, stdout_text, stderr_text))
+        })
+        .await;
+
+        let (status, stdout_text, stderr_text) = match wait_result {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                if let Some(task) = stderr_task.take() {
+                    task.abort();
+                }
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if let Some(task) = stdout_task.take() {
+                    task.abort();
+                }
+                if let Some(task) = stderr_task.take() {
+                    task.abort();
+                }
+                return Err(AppError::new(
+                    "douyin_cli.timeout",
+                    "douyin-open-cli command timed out",
+                    true,
+                ));
+            }
         };
 
         if let Some(parsed) = parse_cli_json(&stdout_text) {
@@ -794,11 +895,12 @@ impl DouyinCli {
         }
 
         if !status.success() {
-            let detail = if !stderr_text.is_empty() {
+            let raw_detail = if !stderr_text.is_empty() {
                 stderr_text
             } else {
                 stdout_text.trim().to_owned()
             };
+            let detail = sanitize_cli_diagnostic(&raw_detail);
             return Err(AppError::new(
                 "douyin_cli.failed",
                 if detail.is_empty() {
@@ -816,6 +918,11 @@ impl DouyinCli {
             false,
         ))
     }
+}
+
+enum StdoutReadError {
+    TooLarge,
+    Io(io::Error),
 }
 
 pub async fn locate_douyin_cli(configured: Option<&Path>) -> Result<PathBuf> {
@@ -887,7 +994,7 @@ fn default_install_candidates() -> Vec<PathBuf> {
 
 async fn resolve_executable(candidate: &Path) -> Option<PathBuf> {
     if candidate.components().count() > 1 {
-        return file_with_pathext(candidate, false).await;
+        return file_with_pathext(candidate, true).await;
     }
     let path_env = env::var_os("PATH")?;
     for directory in env::split_paths(&path_env) {
@@ -999,11 +1106,12 @@ fn map_cli_error(payload: &Value, fallback: &str) -> AppError {
         .and_then(|e| e.get("code"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    let message = err_obj
+    let raw_message = err_obj
         .and_then(|e| e.get("message"))
         .and_then(Value::as_str)
         .filter(|m| !m.trim().is_empty())
         .unwrap_or(fallback);
+    let message = sanitize_cli_diagnostic(raw_message);
     match code {
         "AUTH_REQUIRED" | "AUTH_REFRESH_FAILED" | "SCOPE_INSUFFICIENT" => {
             AppError::new("auth.required", message, false).with_context("cliCode", code)
@@ -1014,8 +1122,11 @@ fn map_cli_error(payload: &Value, fallback: &str) -> AppError {
         "RATE_LIMITED" | "TOO_MANY_REQUESTS" => {
             AppError::new("http.rate_limited", message, true).with_context("cliCode", code)
         }
+        _ if raw_message.contains("HTTP 429") => {
+            AppError::new("http.rate_limited", message, true).with_context("cliCode", code)
+        }
         _ => {
-            let retryable = is_transient_http_message(message);
+            let retryable = is_transient_http_message(raw_message);
             AppError::new("douyin_cli.failed", message, retryable).with_context("cliCode", code)
         }
     }
@@ -1047,7 +1158,7 @@ fn is_transient_http_message(message: &str) -> bool {
 #[derive(Debug, Clone)]
 struct CommentPage {
     total: u64,
-    cursor: i64,
+    cursor: Option<String>,
     has_more: bool,
     comments: Vec<RawComment>,
 }
@@ -1100,10 +1211,15 @@ fn parse_comment_page(payload: &Value, action: &str) -> Result<CommentPage> {
         let err_no = body.get("err_no").and_then(Value::as_i64).unwrap_or(0);
         if err_no != 0 {
             let err_msg = string_field(body, "err_msg")
+                .map(|msg| sanitize_cli_diagnostic(&msg))
                 .unwrap_or_else(|| format!("douyin comment API error {err_no}"));
+            let error_code = if err_no == 429 {
+                "http.rate_limited"
+            } else {
+                "platform.remote_error"
+            };
             return Err(
-                AppError::new("platform.remote_error", err_msg, err_no == 429)
-                    .with_context("errNo", err_no),
+                AppError::new(error_code, err_msg, err_no == 429).with_context("errNo", err_no)
             );
         }
     }
@@ -1111,14 +1227,14 @@ fn parse_comment_page(payload: &Value, action: &str) -> Result<CommentPage> {
     let Some(data) = data else {
         return Ok(CommentPage {
             total: 0,
-            cursor: 0,
+            cursor: None,
             has_more: false,
             comments: Vec::new(),
         });
     };
 
     let total = data.get("total").and_then(Value::as_u64).unwrap_or(0);
-    let cursor = data.get("cursor").and_then(Value::as_i64).unwrap_or(0);
+    let cursor = string_or_int_field(data, "cursor");
     let has_more = match data.get("has_more") {
         Some(Value::Bool(v)) => *v,
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
@@ -1181,12 +1297,9 @@ fn parse_raw_comment_image(value: &Value) -> Option<RawCommentImage> {
         .get("url_list")
         .and_then(Value::as_array)
         .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
+            crate::platforms::sanitize_media_urls(
+                arr.iter().filter_map(Value::as_str).map(str::to_owned),
+            )
         })
         .unwrap_or_default();
     let urls = prioritize_image_urls(raw_urls);
@@ -1243,14 +1356,18 @@ fn select_reply_candidates(
     top_comments: &[RawComment],
     options: &CommentScanOptions,
 ) -> Vec<String> {
+    let valid_comments = top_comments
+        .iter()
+        .filter(|comment| validate_numeric_id(&comment.cid, "comment-id").is_ok())
+        .collect::<Vec<_>>();
     match options.mode {
         CommentScanMode::Top => Vec::new(),
         CommentScanMode::All => {
             let cap = options
                 .max_reply_threads
                 .unwrap_or(DEFAULT_ALL_MODE_MAX_REPLY_THREADS);
-            top_comments
-                .iter()
+            valid_comments
+                .into_iter()
                 .take(cap)
                 .map(|c| c.cid.clone())
                 .collect()
@@ -1259,11 +1376,11 @@ fn select_reply_candidates(
             let cap = options
                 .max_reply_threads
                 .unwrap_or(DEFAULT_MAX_REPLY_THREADS);
-            if top_comments.len() <= cap {
-                return top_comments.iter().map(|c| c.cid.clone()).collect();
+            if valid_comments.len() <= cap {
+                return valid_comments.into_iter().map(|c| c.cid.clone()).collect();
             }
-            let mut scored = top_comments
-                .iter()
+            let mut scored = valid_comments
+                .into_iter()
                 .map(|c| {
                     let has_kw = REPLY_PRIORITY_KEYWORDS.iter().any(|kw| c.text.contains(kw));
                     (has_kw, c.digg_count, c.cid.as_str())
@@ -1388,6 +1505,77 @@ fn string_or_int_field(map: &serde_json::Map<String, Value>, key: &str) -> Optio
     }
 }
 
+fn validate_numeric_id<'a>(value: &'a str, field: &str) -> Result<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(AppError::new(
+            "douyin_cli.invalid_argument",
+            format!("invalid douyin-open-cli {field}"),
+            false,
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn validate_page_token(value: &str) -> Result<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '=' | '+' | '/'))
+    {
+        return Err(AppError::new(
+            "douyin_cli.invalid_argument",
+            "invalid douyin-open-cli page token",
+            false,
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn sanitize_cli_diagnostic(raw: &str) -> String {
+    static URL_CREDS: OnceLock<Regex> = OnceLock::new();
+    static BEARER: OnceLock<Regex> = OnceLock::new();
+    static HEADER_SECRET: OnceLock<Regex> = OnceLock::new();
+    static TOKEN_PAIR: OnceLock<Regex> = OnceLock::new();
+
+    let redacted = URL_CREDS
+        .get_or_init(|| Regex::new(r"://[^/\s:@]+:[^/\s@]*@").expect("valid URL creds regex"))
+        .replace_all(raw.trim(), "://***@");
+    let redacted = BEARER
+        .get_or_init(|| Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+").expect("valid bearer"))
+        .replace_all(&redacted, "Bearer [REDACTED]");
+    let redacted = HEADER_SECRET
+        .get_or_init(|| {
+            Regex::new(r"(?im)\b(Cookie|Authorization)\s*:\s*[^\r\n]+")
+                .expect("valid header secret regex")
+        })
+        .replace_all(&redacted, "$1: [REDACTED]");
+    let redacted = TOKEN_PAIR
+        .get_or_init(|| {
+            Regex::new(
+                r#"(?i)\b(access_token|refresh_token|client_secret|sessionid|sessdata)\s*([=:])\s*"?[^\s",;&}]+"?"#,
+            )
+            .expect("valid token pair regex")
+        })
+        .replace_all(&redacted, "$1$2[REDACTED]");
+
+    let text = redacted.trim();
+    if text.len() <= MAX_DIAGNOSTIC_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_DIAGNOSTIC_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &text[..end])
+}
+
 pub fn comment_download_headers() -> BTreeMap<String, String> {
     BTreeMap::from([(
         "User-Agent".to_owned(),
@@ -1442,5 +1630,47 @@ mod tests {
         assert!(raw.images[0].urls[0].contains(".jpeg?"));
         assert!(!raw.images[0].urls.iter().any(|u| u.contains("watermark")));
         assert!(!raw.images[0].urls.iter().any(|u| u.contains("sticker")));
+    }
+
+    #[test]
+    fn validates_cli_arguments_against_flag_injection() {
+        assert_eq!(
+            validate_numeric_id("7706837708078108415", "video-id").unwrap(),
+            "7706837708078108415"
+        );
+        assert_eq!(
+            validate_numeric_id("--help", "video-id")
+                .unwrap_err()
+                .info
+                .code,
+            "douyin_cli.invalid_argument"
+        );
+        assert_eq!(
+            validate_numeric_id("123;rm -rf /", "comment-id")
+                .unwrap_err()
+                .info
+                .code,
+            "douyin_cli.invalid_argument"
+        );
+        assert_eq!(validate_page_token("0").unwrap(), "0");
+        assert_eq!(
+            validate_page_token("opaque_token+123=").unwrap(),
+            "opaque_token+123="
+        );
+        assert_eq!(
+            validate_page_token("--inject").unwrap_err().info.code,
+            "douyin_cli.invalid_argument"
+        );
+    }
+
+    #[test]
+    fn redacts_secrets_from_cli_diagnostics() {
+        let raw = "proxy https://alice:topsecret@proxy.local:8080 failed; Authorization: Bearer eyJhbGciOi.secret\nCookie: SESSDATA=abc123\naccess_token=tok_xyz";
+        let sanitized = sanitize_cli_diagnostic(raw);
+        assert!(!sanitized.contains("topsecret"));
+        assert!(!sanitized.contains("eyJhbGciOi"));
+        assert!(!sanitized.contains("abc123"));
+        assert!(!sanitized.contains("tok_xyz"));
+        assert!(sanitized.contains("://***@proxy.local:8080"));
     }
 }

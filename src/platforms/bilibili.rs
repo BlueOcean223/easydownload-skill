@@ -1,11 +1,10 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{Arc, OnceLock},
 };
 
-use futures_util::StreamExt;
 use regex::Regex;
-use reqwest::{Response, StatusCode, header::LOCATION, redirect::Policy};
+use reqwest::{StatusCode, header::LOCATION, redirect::Policy};
 use serde_json::{Map, Value, json};
 use time::{Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::Mutex;
@@ -19,7 +18,11 @@ use crate::{
         PartChoice, PlanSource, QualityChoice, SCHEMA_VERSION,
     },
     errors::{AppError, Result},
-    platforms::{PlanSelection, ResolveOptions},
+    platforms::{
+        PlanSelection, ResolveOptions, build_safe_redirect_policy, domain_matches,
+        extract_url_expiry, read_limited_text, safe_file_stem, sanitize_media_url,
+        sanitize_media_urls, validate_redirect_url,
+    },
 };
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -30,9 +33,18 @@ const DEFAULT_API_BASE: &str = "https://api.bilibili.com/";
 const DEFAULT_MALL_BASE: &str = "https://mall.bilibili.com/";
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PARTS: usize = 10_000;
+const MAX_STEM_BYTES: usize = 160;
+
+pub fn matches_url(input: &str) -> bool {
+    host_regex().is_match(input)
+}
+
+pub fn looks_like_bare_id(value: &str) -> bool {
+    parse_bare_identifier(value.trim()).is_some()
+}
 
 pub fn matches(input: &str) -> bool {
-    host_regex().is_match(input) || parse_bare_identifier(input.trim()).is_some()
+    matches_url(input) || looks_like_bare_id(input)
 }
 
 #[derive(Debug, Default)]
@@ -102,10 +114,15 @@ impl BilibiliResolver {
         extra_bilibili_hosts: Vec<String>,
         extra_short_hosts: Vec<String>,
     ) -> Result<Self> {
+        let mut allowed_hosts = vec!["bilibili.com".to_owned(), "b23.tv".to_owned()];
+        allowed_hosts.extend(extra_bilibili_hosts.iter().cloned());
         let credentials =
             CredentialStore::new(options.config_dir.clone(), options.cookies_path.clone());
         Ok(Self {
-            client: build_client(&options, Policy::limited(10))?,
+            client: build_client(
+                &options,
+                build_safe_redirect_policy(Some(allowed_hosts), 10),
+            )?,
             redirect_client: build_client(&options, Policy::none())?,
             endpoints,
             credentials,
@@ -148,16 +165,19 @@ impl BilibiliResolver {
                 false,
             ));
         }
-        if let Some(parsed) = parse_bare_identifier(trimmed) {
-            return Ok(parsed);
-        }
-        let mut url = self.extract_share_url(trimmed).ok_or_else(|| {
-            AppError::new(
-                "input.url_not_found",
-                "could not extract bilibili URL or identifier",
-                false,
-            )
-        })?;
+        let mut url = match self.extract_share_url(trimmed) {
+            Some(url) => url,
+            None => {
+                if let Some(parsed) = parse_bare_identifier(trimmed) {
+                    return Ok(parsed);
+                }
+                return Err(AppError::new(
+                    "input.url_not_found",
+                    "could not extract bilibili URL or identifier",
+                    false,
+                ));
+            }
+        };
         for _ in 0..5 {
             let host = url
                 .host_str()
@@ -197,6 +217,8 @@ impl BilibiliResolver {
     fn extract_share_url(&self, input: &str) -> Option<Url> {
         if let Ok(url) = Url::parse(trim_url(input))
             && matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
             && url
                 .host_str()
                 .is_some_and(|host| self.is_acceptable_host(&host.to_ascii_lowercase()))
@@ -205,9 +227,13 @@ impl BilibiliResolver {
         }
         url_regex().find_iter(input).find_map(|candidate| {
             let url = Url::parse(trim_url(candidate.as_str())).ok()?;
-            url.host_str()
-                .is_some_and(|host| self.is_acceptable_host(&host.to_ascii_lowercase()))
-                .then_some(url)
+            (matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url
+                    .host_str()
+                    .is_some_and(|host| self.is_acceptable_host(&host.to_ascii_lowercase())))
+            .then_some(url)
         })
     }
 
@@ -230,13 +256,10 @@ impl BilibiliResolver {
                     false,
                 )
             })?;
-            return url.join(location).map_err(|_| {
-                AppError::new(
-                    "platform.invalid_response",
-                    "b23 redirect contains an invalid URL",
-                    false,
-                )
-            });
+            return validate_redirect_url(url, location, "b23");
+        }
+        if !status.is_success() && !status.is_redirection() {
+            return Err(AppError::http_status(status));
         }
         Err(AppError::new(
             "platform.short_link_failed",
@@ -250,6 +273,10 @@ impl BilibiliResolver {
         let view = self.fetch_video_view(id).await?;
         if let Some(redirect_url) = string_value(view.get("redirect_url"))
             && let Ok(url) = Url::parse(&redirect_url)
+            && matches!(url.scheme(), "http" | "https")
+            && url
+                .host_str()
+                .is_some_and(|host| self.is_bilibili_host(&host.to_ascii_lowercase()))
             && let Some(ParsedInput::Bangumi { id_kind, id }) = parse_url_identifier(url)
         {
             return self.resolve_bangumi(id_kind, &id).await;
@@ -261,7 +288,7 @@ impl BilibiliResolver {
             .get("owner")
             .and_then(Value::as_object)
             .and_then(|owner| string_value(owner.get("name")));
-        let cover = string_value(view.get("pic"));
+        let cover = string_value(view.get("pic")).and_then(|raw| sanitize_media_url(&raw));
         let mut parts = Vec::new();
         if let Some(pages) = view.get("pages").and_then(Value::as_array) {
             for (index, value) in pages.iter().enumerate() {
@@ -279,8 +306,8 @@ impl BilibiliResolver {
                     bvid: (!bvid.is_empty()).then(|| bvid.clone()),
                     aid,
                     ep_id: None,
+                    section_type: 0,
                     _duration: positive_u64(page_data.get("duration")),
-                    subtitles: Vec::new(),
                 });
             }
         }
@@ -300,19 +327,11 @@ impl BilibiliResolver {
                 bvid: (!bvid.is_empty()).then(|| bvid.clone()),
                 aid,
                 ep_id: None,
+                section_type: 0,
                 _duration: positive_u64(view.get("duration")),
-                subtitles: Vec::new(),
             });
         }
         ensure_part_limit(&parts)?;
-        for part in &mut parts {
-            if let Some(bvid) = part.bvid.as_deref() {
-                part.subtitles = self
-                    .fetch_subtitles(bvid, part.cid)
-                    .await
-                    .unwrap_or_default();
-            }
-        }
         let current_index = page
             .map(|page| page.saturating_sub(1) as usize)
             .unwrap_or_default()
@@ -377,6 +396,9 @@ impl BilibiliResolver {
             .filter(|value| !value.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
+            let section_type = episode
+                .get("section_type")
+                .map_or(0, |value| flexible_i64(Some(value)));
             parts.push(BiliPart {
                 index: parts.len(),
                 page: parts.len() as u32 + 1,
@@ -390,8 +412,8 @@ impl BilibiliResolver {
                 aid: positive_u64(episode.get("aid")),
                 ep_id: positive_u64(episode.get("ep_id"))
                     .or_else(|| positive_u64(episode.get("id"))),
+                section_type,
                 _duration: positive_u64(episode.get("duration")),
-                subtitles: Vec::new(),
             });
         }
         if parts.is_empty() {
@@ -407,16 +429,10 @@ impl BilibiliResolver {
                 .iter()
                 .position(|part| part.ep_id.is_some_and(|episode| episode.to_string() == id))
                 .unwrap_or_default(),
-            _ => episodes
+            _ => parts
                 .iter()
-                .position(|episode| {
-                    episode
-                        .get("section_type")
-                        .map_or(0, |value| flexible_i64(Some(value)))
-                        == 0
-                })
-                .unwrap_or_default()
-                .min(parts.len() - 1),
+                .position(|part| part.section_type == 0)
+                .unwrap_or_default(),
         };
         let streams = self
             .fetch_part_streams(BiliSourceKind::Bangumi, &parts[current_index])
@@ -437,7 +453,7 @@ impl BilibiliResolver {
                 .unwrap_or_else(|| format!("bangumi-{id}")),
             title,
             author,
-            cover: string_value(season.get("cover")),
+            cover: string_value(season.get("cover")).and_then(|raw| sanitize_media_url(&raw)),
             media_kind: MediaKind::Bangumi,
             requires_login: false,
             kind: BilibiliMediaKind::Playable {
@@ -451,9 +467,9 @@ impl BilibiliResolver {
 
     async fn resolve_playlist(&self, input: PlaylistInput) -> Result<BilibiliMedia> {
         let media_id = match &input {
-            PlaylistInput::Collection { .. } => "bili-collection",
-            PlaylistInput::Series { .. } => "bili-series",
-            PlaylistInput::MediaList { .. } => "bili-mediaList",
+            PlaylistInput::Collection { season_id, .. } => format!("bili-collection-{season_id}"),
+            PlaylistInput::Series { series_id, .. } => format!("bili-series-{series_id}"),
+            PlaylistInput::MediaList { up_id, .. } => format!("bili-mediaList-{up_id}"),
         };
         let (title, bvids) = self.fetch_playlist_bvids(input).await?;
         let mut parts = Vec::new();
@@ -496,10 +512,6 @@ impl BilibiliResolver {
                 } else {
                     format!("[{:02}] {}", video_index + 1, video_title)
                 };
-                let subtitles = self
-                    .fetch_subtitles(&view_bvid, cid)
-                    .await
-                    .unwrap_or_default();
                 parts.push(BiliPart {
                     index: parts.len(),
                     page: parts.len() as u32 + 1,
@@ -508,8 +520,8 @@ impl BilibiliResolver {
                     bvid: Some(view_bvid.clone()),
                     aid,
                     ep_id: None,
+                    section_type: 0,
                     _duration: positive_u64(page.get("duration")),
-                    subtitles,
                 });
                 ensure_part_limit(&parts)?;
             }
@@ -528,7 +540,7 @@ impl BilibiliResolver {
         cached_streams.insert(0, streams);
         Ok(BilibiliMedia {
             resolver: self.clone(),
-            id: media_id.to_owned(),
+            id: media_id,
             title,
             author: None,
             cover: None,
@@ -613,15 +625,28 @@ impl BilibiliResolver {
             ));
         }
         let mut all_parts = Vec::new();
+        let mut first_error = None;
         for (course_id, course_title) in courses {
-            let Ok(season) = self
+            let season = match self
                 .fetch_cheese_season(CheeseIdKind::Season, &course_id)
                 .await
-            else {
-                continue;
+            {
+                Ok(season) => season,
+                Err(error) => {
+                    if first_error.is_none() || error.info.retryable {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
             };
-            let Ok(parts) = cheese_parts(&season) else {
-                continue;
+            let parts = match cheese_parts(&season) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
             };
             for mut part in parts {
                 part.index = all_parts.len();
@@ -630,6 +655,11 @@ impl BilibiliResolver {
                 all_parts.push(part);
                 ensure_part_limit(&all_parts)?;
             }
+        }
+        if all_parts.is_empty()
+            && let Some(error) = first_error
+        {
+            return Err(error);
         }
         self.build_cheese_media("Bilibili Cheese Paid Courses".to_owned(), all_parts)
             .await
@@ -687,6 +717,7 @@ impl BilibiliResolver {
             .cloned()
             .unwrap_or_default();
         let mut entries = Vec::new();
+        let mut first_error = None;
         for (index, item) in items.iter().enumerate() {
             let Some(item) = item.as_object() else {
                 continue;
@@ -698,24 +729,36 @@ impl BilibiliResolver {
                 continue;
             };
             let download_url = self.mall_url("mall-c/ship/orderdetails/querydownloadurl")?;
-            let Ok(payload) = self
+            let payload = match self
                 .post_json(
                     download_url,
                     json!({ "orderId": order_id, "shipOrderDetailsId": source_id }),
                 )
                 .await
-            else {
-                continue;
+            {
+                Ok(payload) => payload,
+                Err(error) => {
+                    if first_error.is_none() || error.info.retryable {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
             };
-            if ensure_api_code(&payload, "bilibili gongfang download").is_err() {
+            if let Err(error) = ensure_api_code(&payload, "bilibili gongfang download") {
+                if first_error.is_none() || error.info.retryable {
+                    first_error = Some(error);
+                }
                 continue;
             }
-            let url = payload.get("data").and_then(|data| {
-                string_value(Some(data)).or_else(|| {
-                    data.as_object()
-                        .and_then(|data| string_value(data.get("url")))
+            let url = payload
+                .get("data")
+                .and_then(|data| {
+                    string_value(Some(data)).or_else(|| {
+                        data.as_object()
+                            .and_then(|data| string_value(data.get("url")))
+                    })
                 })
-            });
+                .and_then(|raw| sanitize_media_url(&raw));
             let Some(url) = url else {
                 continue;
             };
@@ -726,13 +769,16 @@ impl BilibiliResolver {
                 path: format!(
                     "{:02}_{}.{}",
                     index + 1,
-                    safe_file_stem(&stem, &source_id),
+                    safe_file_stem(&stem, &source_id, 120),
                     extension_from_content_type(&content_type, &url)
                 ),
                 sources: download_sources(std::slice::from_ref(&url)),
             });
         }
         if entries.is_empty() {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
             return Err(AppError::new(
                 "auth.required",
                 "bilibili gongfang has no downloadable files; login may be required",
@@ -796,7 +842,7 @@ impl BilibiliResolver {
         };
         url.query_pairs_mut().append_pair(key, id);
         let payload = self.get_json(url).await?;
-        if api_code(&payload) != 0 && id_kind == BangumiIdKind::Media {
+        if api_code(&payload) != Some(0) && id_kind == BangumiIdKind::Media {
             let season_id = self.resolve_media_season_id(id).await?;
             let mut fallback = self.api_url("pgc/view/web/season")?;
             fallback
@@ -874,7 +920,7 @@ impl BilibiliResolver {
                 .append_pair("page_num", &page.to_string())
                 .append_pair("page_size", "99");
             let payload = self.get_json(url).await?;
-            if api_code(&payload) != 0 {
+            if api_code(&payload) != Some(0) {
                 if page == 1 {
                     return Err(api_response_error(&payload, "bilibili collection"));
                 }
@@ -945,7 +991,7 @@ impl BilibiliResolver {
                 .append_pair("pn", &page.to_string())
                 .append_pair("ps", "99");
             let payload = self.get_json(url).await?;
-            if api_code(&payload) != 0 {
+            if api_code(&payload) != Some(0) {
                 if page == 1 {
                     return Err(api_response_error(&payload, "bilibili series"));
                 }
@@ -1024,7 +1070,7 @@ impl BilibiliResolver {
             .append_pair("bvid", bvid)
             .append_pair("cid", &cid.to_string());
         let payload = self.get_json(url).await?;
-        if api_code(&payload) != 0 {
+        if api_code(&payload) != Some(0) {
             return Ok(Vec::new());
         }
         let subtitles = payload
@@ -1040,10 +1086,8 @@ impl BilibiliResolver {
             .iter()
             .filter_map(Value::as_object)
             .filter_map(|subtitle| {
-                let mut url = string_value(subtitle.get("subtitle_url"))?;
-                if url.starts_with("//") {
-                    url = format!("https:{url}");
-                }
+                let raw = string_value(subtitle.get("subtitle_url"))?;
+                let url = sanitize_media_url(&raw)?;
                 Some(BiliSubtitle {
                     language: string_value(subtitle.get("lan_doc"))
                         .or_else(|| string_value(subtitle.get("lan")))
@@ -1123,7 +1167,7 @@ impl BilibiliResolver {
             "SESSDATA",
         );
         let payload = self.get_json(url).await?;
-        if api_code(&payload) != 0 {
+        if api_code(&payload) != Some(0) {
             return Err(api_response_error(&payload, "bilibili playurl"));
         }
         let data = payload
@@ -1162,7 +1206,7 @@ impl BilibiliResolver {
 
     async fn fetch_api_data(&self, url: Url) -> Result<Item> {
         let payload = self.get_json(url).await?;
-        if api_code(&payload) != 0 {
+        if api_code(&payload) != Some(0) {
             return Err(api_response_error(&payload, "bilibili API"));
         }
         payload
@@ -1216,7 +1260,7 @@ impl BilibiliResolver {
         let text = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
         let payload = parse_bilibili_json(&text)?;
         if !retried_with_buvid
-            && matches!(api_code(&payload), -412 | -352)
+            && matches!(api_code(&payload), Some(-412 | -352))
             && !cookie_has_name(first_cookie.as_deref(), "buvid3")
             && self.ensure_ephemeral_buvid().await.is_some()
         {
@@ -1297,7 +1341,12 @@ impl BilibiliResolver {
     }
 
     async fn effective_cookie_for(&self, url: &Url) -> Result<Option<String>> {
-        let configured = self.credentials.cookie_header_for(url).await?;
+        let trusted_origin =
+            (!self.extra_bilibili_hosts.is_empty()).then_some(&self.endpoints.api_base);
+        let configured = self
+            .credentials
+            .cookie_header_for_with_trusted_origin(url, trusted_origin)
+            .await?;
         let ephemeral = {
             let guard = self.ephemeral_buvid.lock().await;
             guard.cookie.clone()
@@ -1333,7 +1382,7 @@ impl BilibiliResolver {
         }
         let text = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
         let payload = parse_bilibili_json(&text)?;
-        if api_code(&payload) != 0 {
+        if api_code(&payload) != Some(0) {
             return Ok(None);
         }
         let Some(data) = payload.get("data").and_then(Value::as_object) else {
@@ -1428,8 +1477,8 @@ struct BiliPart {
     bvid: Option<String>,
     aid: Option<u64>,
     ep_id: Option<u64>,
+    section_type: i64,
     _duration: Option<u64>,
-    subtitles: Vec<BiliSubtitle>,
 }
 
 #[derive(Debug, Clone)]
@@ -1533,10 +1582,12 @@ impl BilibiliMedia {
         let created_at = OffsetDateTime::now_utc();
         let tasks = match &self.kind {
             BilibiliMediaKind::Gongfang { entries } => {
-                let relative_path = selection
-                    .output
-                    .clone()
-                    .unwrap_or_else(|| format!("{}.zip", safe_file_stem(&self.title, &self.id)));
+                let relative_path = selection.output.clone().unwrap_or_else(|| {
+                    format!(
+                        "{}.zip",
+                        safe_file_stem(&self.title, &self.id, MAX_STEM_BYTES)
+                    )
+                });
                 vec![DownloadTask::Archive {
                     id: self.id.clone(),
                     entries: entries.clone(),
@@ -1573,10 +1624,11 @@ impl BilibiliMedia {
                         .output
                         .clone()
                         .unwrap_or_else(|| format!("{default_stem}.mp4"));
+                    let part_num = part.index + 1;
                     let task_id = if selected.len() == 1 {
                         self.id.clone()
                     } else {
-                        format!("{}-p{}", self.id, part.page)
+                        format!("{}-p{part_num}", self.id)
                     };
                     tasks.push(DownloadTask::Mux {
                         id: task_id,
@@ -1597,31 +1649,53 @@ impl BilibiliMedia {
                             relative_path: relative_path.clone(),
                         },
                     });
-                    let subtitle_stem = strip_output_extension(&relative_path);
-                    for (subtitle_index, subtitle) in part.subtitles.iter().enumerate() {
-                        let language = safe_file_stem(&subtitle.language, "subtitle");
-                        tasks.push(DownloadTask::File {
-                            id: format!(
-                                "{}-p{}-sub-{}-{}",
-                                self.id,
-                                part.page,
-                                subtitle_index + 1,
-                                language
-                            ),
-                            sources: download_sources(std::slice::from_ref(&subtitle.url)),
-                            output: OutputSpec {
-                                relative_path: format!("{subtitle_stem}.{language}.json"),
-                            },
-                        });
+                    if matches!(source_kind, BiliSourceKind::Video)
+                        && let Some(bvid) = part.bvid.as_deref()
+                    {
+                        let subtitles = self
+                            .resolver
+                            .fetch_subtitles(bvid, part.cid)
+                            .await
+                            .unwrap_or_default();
+                        let subtitle_stem = strip_output_extension(&relative_path);
+                        let mut seen_sub_paths = HashSet::new();
+                        for (subtitle_index, subtitle) in subtitles.iter().enumerate() {
+                            let language = safe_file_stem(&subtitle.language, "subtitle", 48);
+                            let mut sub_path = format!("{subtitle_stem}.{language}.json");
+                            if !seen_sub_paths.insert(sub_path.to_ascii_lowercase()) {
+                                sub_path = format!(
+                                    "{subtitle_stem}.{language}.{}.json",
+                                    subtitle_index + 1
+                                );
+                                seen_sub_paths.insert(sub_path.to_ascii_lowercase());
+                            }
+                            tasks.push(DownloadTask::File {
+                                id: format!(
+                                    "{}-p{part_num}-sub-{}-{}",
+                                    self.id,
+                                    subtitle_index + 1,
+                                    language
+                                ),
+                                sources: download_sources(std::slice::from_ref(&subtitle.url)),
+                                output: OutputSpec {
+                                    relative_path: sub_path,
+                                },
+                            });
+                        }
                     }
                 }
                 tasks
             }
         };
+        let default_expires = created_at + TimeDuration::minutes(30);
+        let expires_at = Some(
+            earliest_task_expiry(&tasks, created_at)
+                .map_or(default_expires, |exp| exp.min(default_expires)),
+        );
         let plan = DownloadPlan {
             schema_version: SCHEMA_VERSION,
             created_at,
-            expires_at: Some(created_at + TimeDuration::minutes(30)),
+            expires_at,
             source: PlanSource {
                 platform: "bilibili".to_owned(),
                 media_id: self.id.clone(),
@@ -1634,9 +1708,13 @@ impl BilibiliMedia {
 
     fn file_stem(&self, part: Option<&BiliPart>) -> String {
         if let Some(part) = part {
+            let prefix = safe_file_stem(&self.title, &self.id, 72);
+            let part_tag = format!("P{:02}", part.index + 1);
+            let part_title = safe_file_stem(&part.title, &part_tag, 72);
             return safe_file_stem(
-                &format!("{}_P{:02}_{}", self.title, part.page, part.title),
+                &format!("{prefix}_{part_tag}_{part_title}"),
                 &self.id,
+                MAX_STEM_BYTES,
             );
         }
         safe_file_stem(
@@ -1650,6 +1728,7 @@ impl BilibiliMedia {
             .collect::<Vec<_>>()
             .join("_"),
             &self.id,
+            MAX_STEM_BYTES,
         )
     }
 }
@@ -1752,7 +1831,7 @@ fn dash_urls(item: &Item) -> Vec<String> {
     ];
     urls.extend(string_array(item.get("backupUrl")));
     urls.extend(string_array(item.get("backup_url")));
-    let mut urls = unique_strings(urls);
+    let mut urls = sanitize_media_urls(urls);
     if urls.iter().any(|url| is_bilibili_media_cdn_url(url)) {
         urls.sort_by_key(|url| bilibili_cdn_priority(url));
     }
@@ -2070,8 +2149,8 @@ fn cheese_parts(season: &Item) -> Result<Vec<BiliPart>> {
             bvid: None,
             aid: None,
             ep_id: id.parse().ok(),
+            section_type: 0,
             _duration: positive_u64(episode.get("duration")),
-            subtitles: Vec::new(),
         });
         ensure_part_limit(&parts)?;
     }
@@ -2086,13 +2165,15 @@ fn cheese_parts(season: &Item) -> Result<Vec<BiliPart>> {
 }
 
 fn parse_bare_identifier(input: &str) -> Option<ParsedInput> {
-    if input.to_ascii_lowercase().starts_with("http://")
-        || input.to_ascii_lowercase().starts_with("https://")
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed.to_ascii_lowercase().starts_with("http://")
+        || trimmed.to_ascii_lowercase().starts_with("https://")
     {
         return None;
     }
-    if let Some(id) = cheese_ep_regex()
-        .captures(input)
+    if let Some(id) = bare_cheese_ep_regex()
+        .captures(trimmed)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Cheese {
@@ -2100,8 +2181,8 @@ fn parse_bare_identifier(input: &str) -> Option<ParsedInput> {
             id: Some(id.as_str().to_owned()),
         });
     }
-    if let Some(id) = cheese_ss_regex()
-        .captures(input)
+    if let Some(id) = bare_cheese_ss_regex()
+        .captures(trimmed)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Cheese {
@@ -2109,8 +2190,8 @@ fn parse_bare_identifier(input: &str) -> Option<ParsedInput> {
             id: Some(id.as_str().to_owned()),
         });
     }
-    if let Some(id) = ep_regex()
-        .captures(input)
+    if let Some(id) = bare_ep_regex()
+        .captures(trimmed)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Bangumi {
@@ -2118,8 +2199,8 @@ fn parse_bare_identifier(input: &str) -> Option<ParsedInput> {
             id: id.as_str().to_owned(),
         });
     }
-    if let Some(id) = ss_regex()
-        .captures(input)
+    if let Some(id) = bare_ss_regex()
+        .captures(trimmed)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Bangumi {
@@ -2127,8 +2208,8 @@ fn parse_bare_identifier(input: &str) -> Option<ParsedInput> {
             id: id.as_str().to_owned(),
         });
     }
-    if let Some(id) = md_regex()
-        .captures(input)
+    if let Some(id) = bare_md_regex()
+        .captures(trimmed)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Bangumi {
@@ -2136,14 +2217,14 @@ fn parse_bare_identifier(input: &str) -> Option<ParsedInput> {
             id: id.as_str().to_owned(),
         });
     }
-    if let Some(id) = bv_regex().find(input) {
+    if let Some(id) = bare_bv_regex().find(trimmed) {
         return Some(ParsedInput::Video {
             id: id.as_str().to_owned(),
             page: None,
         });
     }
-    av_regex()
-        .captures(input)
+    bare_av_regex()
+        .captures(trimmed)
         .and_then(|capture| capture.get(1))
         .map(|id| ParsedInput::Video {
             id: format!("av{}", id.as_str()),
@@ -2167,7 +2248,7 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
     if let Some(bvid) = url
         .query_pairs()
         .find_map(|(key, value)| (key == "bvid").then(|| value.into_owned()))
-        .filter(|value| bv_regex().is_match(value))
+        .filter(|value| bare_bv_regex().is_match(value))
         && url.path().contains("/festival/")
     {
         return Some(ParsedInput::Video {
@@ -2175,14 +2256,9 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
             page: None,
         });
     }
-    let path_with_query = format!(
-        "{}{}",
-        url.path(),
-        url.query()
-            .map_or(String::new(), |query| format!("?{query}"))
-    );
+    let path = url.path().to_owned();
     if let Some(id) = cheese_ep_regex()
-        .captures(&path_with_query)
+        .captures(&path)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Cheese {
@@ -2191,7 +2267,7 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
         });
     }
     if let Some(id) = cheese_ss_regex()
-        .captures(&path_with_query)
+        .captures(&path)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Cheese {
@@ -2199,14 +2275,14 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
             id: Some(id.as_str().to_owned()),
         });
     }
-    if domain_matches(&host, "bilibili.com") && url.path().trim_end_matches('/') == "/cheese" {
+    if domain_matches(&host, "bilibili.com") && path.trim_end_matches('/') == "/cheese" {
         return Some(ParsedInput::Cheese {
             id_kind: CheeseIdKind::Paid,
             id: None,
         });
     }
     if let Some(id) = gongfang_regex()
-        .captures(&format!("{host}{}", url.path()))
+        .captures(&format!("{host}{path}"))
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Gongfang {
@@ -2214,7 +2290,7 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
         });
     }
     if host == "space.bilibili.com" {
-        if let Some(capture) = collection_path_regex().captures(url.path()) {
+        if let Some(capture) = collection_path_regex().captures(&path) {
             let sid = url
                 .query_pairs()
                 .find_map(|(key, value)| (key == "sid").then(|| value.into_owned()))?;
@@ -2223,7 +2299,7 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
                 season_id: sid,
             });
         }
-        if let Some(capture) = series_path_regex().captures(url.path()) {
+        if let Some(capture) = series_path_regex().captures(&path) {
             let sid = url
                 .query_pairs()
                 .find_map(|(key, value)| (key == "sid").then(|| value.into_owned()))?;
@@ -2232,7 +2308,7 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
                 series_id: sid,
             });
         }
-        if let Some(capture) = lists_path_regex().captures(url.path()) {
+        if let Some(capture) = lists_path_regex().captures(&path) {
             let sid = capture
                 .get(2)
                 .map(|value| value.as_str().to_owned())
@@ -2247,7 +2323,7 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
         }
     }
     if matches!(host.as_str(), "www.bilibili.com" | "bilibili.com")
-        && let Some(capture) = web_list_regex().captures(url.path())
+        && let Some(capture) = web_list_regex().captures(&path)
     {
         let up_id = capture.get(1)?.as_str().to_owned();
         if let Some(sid) = url
@@ -2259,13 +2335,32 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
                 season_id: sid,
             });
         }
+        let canonical = Url::parse(&format!("https://www.bilibili.com/list/{up_id}")).ok()?;
         return Some(ParsedInput::MediaList {
-            raw_url: url,
+            raw_url: canonical,
             up_id,
         });
     }
+    let page = url
+        .query_pairs()
+        .find_map(|(key, value)| (key == "p").then(|| value.parse().ok()).flatten());
+    if let Some(id) = bv_regex().find(&path) {
+        return Some(ParsedInput::Video {
+            id: id.as_str().to_owned(),
+            page,
+        });
+    }
+    if let Some(id) = av_regex()
+        .captures(&path)
+        .and_then(|capture| capture.get(1))
+    {
+        return Some(ParsedInput::Video {
+            id: format!("av{}", id.as_str()),
+            page,
+        });
+    }
     if let Some(id) = ep_regex()
-        .captures(&path_with_query)
+        .captures(&path)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Bangumi {
@@ -2274,7 +2369,7 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
         });
     }
     if let Some(id) = ss_regex()
-        .captures(&path_with_query)
+        .captures(&path)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Bangumi {
@@ -2283,7 +2378,7 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
         });
     }
     if let Some(id) = md_regex()
-        .captures(&path_with_query)
+        .captures(&path)
         .and_then(|capture| capture.get(1))
     {
         return Some(ParsedInput::Bangumi {
@@ -2291,22 +2386,19 @@ fn parse_url_identifier(mut url: Url) -> Option<ParsedInput> {
             id: id.as_str().to_owned(),
         });
     }
-    if let Some(id) = bv_regex().find(&path_with_query) {
-        return Some(ParsedInput::Video {
-            id: id.as_str().to_owned(),
-            page: url
-                .query_pairs()
-                .find_map(|(key, value)| (key == "p").then(|| value.parse().ok()).flatten()),
-        });
+    if let Some(bvid) = url
+        .query_pairs()
+        .find_map(|(key, value)| (key == "bvid").then(|| value.into_owned()))
+        .filter(|value| bare_bv_regex().is_match(value))
+    {
+        return Some(ParsedInput::Video { id: bvid, page });
     }
-    av_regex()
-        .captures(&path_with_query)
-        .and_then(|capture| capture.get(1))
-        .map(|id| ParsedInput::Video {
-            id: format!("av{}", id.as_str()),
-            page: url
-                .query_pairs()
-                .find_map(|(key, value)| (key == "p").then(|| value.parse().ok()).flatten()),
+    url.query_pairs()
+        .find_map(|(key, value)| (key == "aid").then(|| value.into_owned()))
+        .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .map(|aid| ParsedInput::Video {
+            id: format!("av{aid}"),
+            page,
         })
 }
 
@@ -2392,7 +2484,7 @@ fn resource_limit_error() -> AppError {
 }
 
 fn pgc_result(payload: Value, owner: &str) -> Result<Item> {
-    if api_code(&payload) != 0 {
+    if api_code(&payload) != Some(0) {
         return Err(api_response_error(&payload, owner));
     }
     payload
@@ -2409,35 +2501,39 @@ fn pgc_result(payload: Value, owner: &str) -> Result<Item> {
 }
 
 fn ensure_api_code(payload: &Value, owner: &str) -> Result<()> {
-    if api_code(payload) == 0 {
+    if api_code(payload) == Some(0) {
         Ok(())
     } else {
         Err(api_response_error(payload, owner))
     }
 }
 
-fn api_code(payload: &Value) -> i64 {
-    payload
-        .get("code")
-        .map_or(-1, |value| flexible_i64(Some(value)))
+fn api_code(payload: &Value) -> Option<i64> {
+    parse_i64(payload.get("code"))
 }
 
 fn api_response_error(payload: &Value, owner: &str) -> AppError {
-    let code = api_code(payload);
+    let Some(code) = api_code(payload) else {
+        return AppError::new(
+            "platform.invalid_response",
+            format!("{owner} response is missing a valid code"),
+            false,
+        );
+    };
     let message = string_value(payload.get("message")).unwrap_or_default();
-    let error_code = if matches!(code, -101 | -10403 | -403) {
-        "auth.required"
-    } else if matches!(code, -412 | -352) {
-        "platform.risk_control"
-    } else {
-        "platform.remote_error"
+    let (error_code, retryable) = match code {
+        -101 | -10403 | -403 => ("auth.required", false),
+        -412 | -352 => ("platform.risk_control", false),
+        -509 => ("http.rate_limited", true),
+        -404 | 62002 => ("platform.not_found", false),
+        _ => ("platform.remote_error", false),
     };
     AppError::new(
         error_code,
         format!("{owner} API error {code}: {message}")
             .trim()
             .to_owned(),
-        false,
+        retryable,
     )
     .with_context("remoteCode", code)
 }
@@ -2504,42 +2600,11 @@ fn build_client(options: &ResolveOptions, redirect: Policy) -> Result<reqwest::C
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        builder = builder.proxy(
-            reqwest::Proxy::all(proxy)
-                .map_err(|_| AppError::new("proxy.invalid", "invalid proxy URL", false))?,
-        );
+        builder = builder.proxy(crate::build_proxy(proxy)?);
     }
     builder
         .build()
         .map_err(|error| AppError::http_request(&error))
-}
-
-async fn read_limited_text(response: Response, limit: usize) -> Result<String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(response_too_large(limit));
-    }
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| AppError::http_request(&error))?;
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(response_too_large(limit));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn response_too_large(limit: usize) -> AppError {
-    AppError::new(
-        "platform.response_too_large",
-        "platform response exceeded the configured size limit",
-        false,
-    )
-    .with_context("maximum", limit)
 }
 
 fn page_headers(cookie: Option<&str>) -> reqwest::header::HeaderMap {
@@ -2660,12 +2725,44 @@ fn positive_u64(value: Option<&Value>) -> Option<u64> {
     (value > 0).then_some(value)
 }
 
-fn flexible_i64(value: Option<&Value>) -> i64 {
-    match value {
-        Some(Value::Number(value)) => value.as_i64().unwrap_or_default(),
-        Some(Value::String(value)) => value.trim().parse().unwrap_or_default(),
-        _ => 0,
+fn earliest_task_expiry(tasks: &[DownloadTask], now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let mut earliest: Option<OffsetDateTime> = None;
+    for task in tasks {
+        let urls: Vec<&str> = match task {
+            DownloadTask::File { sources, .. } => sources.iter().map(|s| s.url.as_str()).collect(),
+            DownloadTask::Archive { entries, .. } => entries
+                .iter()
+                .flat_map(|entry| entry.sources.iter().map(|s| s.url.as_str()))
+                .collect(),
+            DownloadTask::Mux { tracks, .. } => tracks
+                .iter()
+                .flat_map(|track| track.sources.iter().map(|s| s.url.as_str()))
+                .collect(),
+        };
+        for url in urls {
+            if let Some(exp) = extract_url_expiry(url)
+                && exp > now
+            {
+                earliest = Some(match earliest {
+                    Some(current) => current.min(exp),
+                    None => exp,
+                });
+            }
+        }
     }
+    earliest
+}
+
+fn parse_i64(value: Option<&Value>) -> Option<i64> {
+    match value {
+        Some(Value::Number(value)) => value.as_i64(),
+        Some(Value::String(value)) => value.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn flexible_i64(value: Option<&Value>) -> i64 {
+    parse_i64(value).unwrap_or_default()
 }
 
 fn unique_strings(values: Vec<String>) -> Vec<String> {
@@ -2675,40 +2772,6 @@ fn unique_strings(values: Vec<String>) -> Vec<String> {
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty() && seen.insert(value.clone()))
         .collect()
-}
-
-fn safe_file_stem(value: &str, fallback: &str) -> String {
-    let mut output = String::new();
-    let mut previous_space = false;
-    for ch in value.chars() {
-        let replacement = if ch.is_control()
-            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        {
-            '_'
-        } else if ch.is_whitespace() {
-            ' '
-        } else {
-            ch
-        };
-        if replacement == ' ' {
-            if previous_space {
-                continue;
-            }
-            previous_space = true;
-        } else {
-            previous_space = false;
-        }
-        output.push(replacement);
-        if output.chars().count() >= 120 {
-            break;
-        }
-    }
-    let output = output.trim().trim_end_matches([' ', '.']).to_owned();
-    if output.is_empty() {
-        fallback.to_owned()
-    } else {
-        output
-    }
 }
 
 fn strip_extension(name: &str, extension: &str) -> String {
@@ -2783,20 +2846,11 @@ fn trim_url(value: &str) -> &str {
     })
 }
 
-fn domain_matches(host: &str, allowed: &str) -> bool {
-    host == allowed
-        || host
-            .strip_suffix(allowed)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-}
-
 fn host_regex() -> &'static Regex {
     static HOST: OnceLock<Regex> = OnceLock::new();
     HOST.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:^|//)(?:[^/]+\.)?(?:bilibili\.com|b23\.tv)(?:[/:?#]|$)|\b(?:BV[0-9A-Za-z]+|av\d+|ep\d+|ss\d+|md\d+)\b",
-        )
-        .expect("valid bilibili matcher regex")
+        Regex::new(r"(?i)(?:^|//)(?:[^/]+\.)?(?:bilibili\.com|b23\.tv)(?:[/:?#]|$)")
+            .expect("valid bilibili host regex")
     })
 }
 
@@ -2814,7 +2868,15 @@ macro_rules! regex_fn {
     };
 }
 
-regex_fn!(bv_regex, r"(?i)\bBV[0-9A-Za-z]+\b");
+regex_fn!(bare_bv_regex, r"(?i)^BV1[0-9A-Za-z]{9,11}$");
+regex_fn!(bare_av_regex, r"(?i)^av(\d+)$");
+regex_fn!(bare_ep_regex, r"(?i)^ep(\d+)$");
+regex_fn!(bare_ss_regex, r"(?i)^ss(\d+)$");
+regex_fn!(bare_md_regex, r"(?i)^md(\d+)$");
+regex_fn!(bare_cheese_ep_regex, r"(?i)^/?cheese/play/ep(\d+)$");
+regex_fn!(bare_cheese_ss_regex, r"(?i)^/?cheese/play/ss(\d+)$");
+
+regex_fn!(bv_regex, r"(?i)\bBV1[0-9A-Za-z]{9,11}\b");
 regex_fn!(av_regex, r"(?i)\bav(\d+)\b");
 regex_fn!(ep_regex, r"(?i)(?:^|/bangumi/play/|\b)ep(\d+)\b");
 regex_fn!(ss_regex, r"(?i)(?:^|/bangumi/play/|\b)ss(\d+)\b");
@@ -2840,3 +2902,26 @@ regex_fn!(
 regex_fn!(items_name_regex, r#""itemsName"\s*:\s*"((?:\\.|[^"\\])*)""#);
 
 type Item = Map<String, Value>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_video_url_even_when_query_contains_md_or_text_contains_ep() {
+        let resolver = BilibiliResolver::new(ResolveOptions::default()).unwrap();
+        let url = resolver
+            .extract_share_url("[EP01] 看视频 https://www.bilibili.com/video/BV1xx411c7mD?from=md5")
+            .unwrap();
+        match parse_url_identifier(url).unwrap() {
+            ParsedInput::Video { id, page } => {
+                assert_eq!(id, "BV1xx411c7mD");
+                assert_eq!(page, None);
+            }
+            other => panic!("expected video, got {other:?}"),
+        }
+        assert!(parse_bare_identifier("[EP01] random text").is_none());
+        assert!(parse_bare_identifier("ep123").is_some());
+        assert!(parse_bare_identifier("BV1xx411c7mD").is_some());
+    }
+}

@@ -486,7 +486,14 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
                         false,
                     ));
                 }
-                let plan = read_plan(args.plan.as_deref().expect("clap requires a plan")).await?;
+                let plan_path = args.plan.as_deref().ok_or_else(|| {
+                    AppError::new(
+                        "cli.invalid_arguments",
+                        "execute requires a DownloadPlan path or a control action",
+                        false,
+                    )
+                })?;
+                let plan = read_plan(plan_path).await?;
                 let dedupe = args.execution.dedupe;
                 run_execution(plan, args.execution, dedupe, proxy, cookies_path, &context).await
             }
@@ -530,10 +537,7 @@ async fn resolve_input(
     if let Some(path) = cookies_path.as_deref() {
         crate::credentials::validate_cookie_file(path).await?;
     }
-    let config_dir = context
-        .config_dir
-        .clone()
-        .unwrap_or_else(crate::credentials::default_config_dir);
+    let config_dir = resolve_context_config_dir(context)?;
     let options = ResolveOptions {
         proxy: proxy.clone(),
         timeout: Duration::from_secs(30),
@@ -555,19 +559,34 @@ async fn resolve_input(
             .await?;
         return Ok(ResolvedMedia::Douyin(media));
     }
-    if let Some(api_url) = context.kuaishou_api_url.as_deref()
-        && !crate::platforms::xiaohongshu::matches(input)
-        && !crate::platforms::douyin::matches(input)
-        && !crate::platforms::bilibili::matches(input)
-        && (kuaishou::matches(input) || kuaishou::looks_like_bare_photo_id(input.trim()))
-    {
-        return Ok(ResolvedMedia::Kuaishou(
-            KuaishouResolver::with_api_url(options, api_url)?
-                .resolve(input)
-                .await?,
-        ));
+    if let Some(api_url) = context.kuaishou_api_url.as_deref() {
+        let trimmed = input.trim();
+        let matched_other_url = crate::platforms::xiaohongshu::matches_url(input)
+            || crate::platforms::douyin::matches_url(input)
+            || crate::platforms::bilibili::matches_url(input);
+        let matched_other_bare = crate::platforms::xiaohongshu::looks_like_note_id(trimmed)
+            || crate::platforms::douyin::looks_like_aweme_id(trimmed)
+            || crate::platforms::bilibili::looks_like_bare_id(trimmed);
+        if !matched_other_url
+            && (kuaishou::matches(input)
+                || (!matched_other_bare && kuaishou::looks_like_bare_photo_id(trimmed)))
+        {
+            return Ok(ResolvedMedia::Kuaishou(
+                KuaishouResolver::with_api_url(options, api_url)?
+                    .resolve(input)
+                    .await?,
+            ));
+        }
     }
     crate::platforms::resolve(input, options).await
+}
+
+fn resolve_context_config_dir(context: &AppContext) -> Result<PathBuf> {
+    match context.config_dir.as_ref() {
+        Some(dir) if !dir.as_os_str().is_empty() => Ok(dir.clone()),
+        Some(_) => Err(crate::credentials::missing_config_dir_error()),
+        None => crate::credentials::resolve_default_config_dir(),
+    }
 }
 
 async fn resolve_douyin_cli_path(
@@ -590,10 +609,7 @@ async fn run_runtime_config(
     context: &AppContext,
 ) -> Result<bool> {
     validate_runtime_config_args(action, &args)?;
-    let config_dir = context
-        .config_dir
-        .clone()
-        .unwrap_or_else(crate::credentials::default_config_dir);
+    let config_dir = resolve_context_config_dir(context)?;
     let config = match action {
         RuntimeConfigActionArg::Get => {
             crate::runtime_config::RuntimeConfig::load(&config_dir).await?
@@ -690,10 +706,7 @@ async fn run_bilibili_auth(
     context: &AppContext,
 ) -> Result<bool> {
     validate_bilibili_auth_args(action, &args)?;
-    let config_dir = context
-        .config_dir
-        .clone()
-        .unwrap_or_else(crate::credentials::default_config_dir);
+    let config_dir = resolve_context_config_dir(context)?;
     let client = if let Some(base_url) = context.bilibili_auth_base_url.as_deref() {
         BilibiliAuthClient::with_base_url(
             Some(config_dir),
@@ -715,17 +728,39 @@ async fn run_bilibili_auth(
             })?;
         }
         BilibiliAuthActionArg::Poll => {
-            let result = client
-                .poll_session(args.auth_session.as_deref().expect("validated session id"))
-                .await?;
+            let session = args
+                .auth_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        "cli.invalid_arguments",
+                        "--auth-session is required for bilibili auth poll",
+                        false,
+                    )
+                })?;
+            let result = client.poll_session(session).await?;
             write_control_output(&result, &args.execution, || {
                 println!("Bilibili QR status: {} ({})", result.message, result.code);
             })?;
         }
         BilibiliAuthActionArg::Wait => {
+            let session = args
+                .auth_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        "cli.invalid_arguments",
+                        "--auth-session is required for bilibili auth wait",
+                        false,
+                    )
+                })?;
             let result = client
                 .wait_for_login(
-                    args.auth_session.as_deref().expect("validated session id"),
+                    session,
                     Duration::from_millis(args.auth_interval_ms.unwrap_or(2_000)),
                     Duration::from_secs(args.auth_timeout_seconds.unwrap_or(180)),
                 )
@@ -780,7 +815,7 @@ fn validate_bilibili_auth_args(action: BilibiliAuthActionArg, args: &ExecuteArgs
             false,
         ));
     }
-    if !requires_session && session.is_some() {
+    if !requires_session && args.auth_session.is_some() {
         return Err(AppError::new(
             "cli.invalid_arguments",
             "--auth-session is only valid for bilibili auth poll and wait",
@@ -800,13 +835,6 @@ fn validate_bilibili_auth_args(action: BilibiliAuthActionArg, args: &ExecuteArgs
         return Err(AppError::new(
             "cli.invalid_arguments",
             "auth interval and timeout must be positive",
-            false,
-        ));
-    }
-    if args.auth_interval_ms.is_some() || args.auth_timeout_seconds.is_some() {
-        return Err(AppError::new(
-            "cli.invalid_arguments",
-            "auth interval and timeout cannot be used with --config",
             false,
         ));
     }
@@ -835,10 +863,7 @@ async fn run_douyin_auth(
     context: &AppContext,
 ) -> Result<bool> {
     validate_douyin_auth_args(action, &args)?;
-    let config_dir = context
-        .config_dir
-        .clone()
-        .unwrap_or_else(crate::credentials::default_config_dir);
+    let config_dir = resolve_context_config_dir(context)?;
     let configured_cli = resolve_douyin_cli_path(douyin_cli_arg, &config_dir).await?;
     let cli = DouyinCli::discover(configured_cli.as_deref(), proxy).await?;
     match action {
@@ -976,10 +1001,7 @@ async fn run_execution(
         Arc::new(NoopEventSink)
     };
     let defaults = ExecuteOptions::default();
-    let config_dir = context
-        .config_dir
-        .clone()
-        .unwrap_or_else(crate::credentials::default_config_dir);
+    let config_dir = resolve_context_config_dir(context)?;
     let env_output = if args.output_dir.is_none() {
         env::var_os("EASYDL_OUTPUT_DIR")
             .filter(|value| !value.is_empty())
@@ -1067,21 +1089,56 @@ async fn run_execution(
 }
 
 async fn read_plan(path: &str) -> Result<DownloadPlan> {
+    const MAX_PLAN_BYTES: usize = 32 * 1024 * 1024;
     let text = if path == "-" {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text).map_err(|error| {
+        let bytes = tokio::task::spawn_blocking(move || {
+            let mut bytes = Vec::new();
+            io::stdin()
+                .take((MAX_PLAN_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            Ok::<_, io::Error>(bytes)
+        })
+        .await
+        .map_err(|error| {
+            AppError::new(
+                "plan.read_failed",
+                format!("failed to join stdin reader: {error}"),
+                false,
+            )
+        })?
+        .map_err(|error| {
             AppError::new(
                 "plan.read_failed",
                 format!("failed to read plan from stdin: {error}"),
                 false,
             )
         })?;
-        text
+        if bytes.len() > MAX_PLAN_BYTES {
+            return Err(AppError::new(
+                "plan.read_failed",
+                "DownloadPlan from stdin exceeds maximum size limit",
+                false,
+            )
+            .with_context("maximum", MAX_PLAN_BYTES));
+        }
+        String::from_utf8(bytes).map_err(|error| {
+            AppError::new(
+                "plan.invalid_json",
+                format!("DownloadPlan stdin is not valid UTF-8: {error}"),
+                false,
+            )
+        })?
     } else {
-        tokio::fs::read_to_string(path).await.map_err(|error| {
+        crate::private_fs::read_bounded_text_file(
+            std::path::Path::new(path),
+            MAX_PLAN_BYTES,
+            "read plan file",
+        )
+        .await
+        .map_err(|error| {
             AppError::new(
                 "plan.read_failed",
-                format!("failed to read plan file {path}: {error}"),
+                format!("failed to read plan file {path}: {}", error.info.message),
                 false,
             )
             .with_context("path", path)

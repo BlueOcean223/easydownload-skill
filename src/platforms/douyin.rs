@@ -1,16 +1,16 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::OnceLock,
 };
 
-use futures_util::StreamExt;
 use regex::Regex;
 use reqwest::{
-    Response, StatusCode,
+    StatusCode,
     header::{CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE, SET_COOKIE},
     redirect::Policy,
 };
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use url::Url;
 
@@ -21,9 +21,17 @@ use crate::{
         MediaChoices, MediaKind, MediaRequirements, MediaView, OutputSpec, PlanSource,
         QualityChoice, SCHEMA_VERSION,
     },
-    douyin_cli::{CommentScanOptions, DouyinCli, DouyinCommentImage, comment_download_headers},
+    douyin_cli::{
+        CommentScanOptions, DouyinCli, DouyinCommentImage, comment_download_headers,
+        prioritize_image_urls,
+    },
     errors::{AppError, Result},
-    platforms::{AlbumOutput, PlanSelection, ResolveOptions},
+    platforms::{
+        AlbumOutput, PlanSelection, ResolveOptions, build_safe_redirect_policy, domain_matches,
+        extension_from_media_url, extract_js_object_after_marker, extract_url_expiry,
+        read_limited_text, safe_file_stem, sanitize_media_url, sanitize_media_urls,
+        validate_redirect_url,
+    },
 };
 
 const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1";
@@ -35,11 +43,9 @@ const DEFAULT_PLAY_BASE_URL: &str = "https://aweme.snssdk.com/aweme/v1/play/";
 const DEFAULT_TTWID_URL: &str = "https://ttwid.bytedance.com/ttwid/union/register/";
 const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_IMAGES: usize = 10_000;
+const MAX_STEM_BYTES: usize = 160;
 
-pub fn matches(input: &str) -> bool {
-    if looks_like_aweme_id(input.trim()) {
-        return true;
-    }
+pub fn matches_url(input: &str) -> bool {
     static HOST: OnceLock<Regex> = OnceLock::new();
     HOST.get_or_init(|| {
         Regex::new(
@@ -48,6 +54,10 @@ pub fn matches(input: &str) -> bool {
         .expect("valid douyin host regex")
     })
     .is_match(input)
+}
+
+pub fn matches(input: &str) -> bool {
+    matches_url(input) || looks_like_aweme_id(input.trim())
 }
 
 pub fn looks_like_aweme_id(value: &str) -> bool {
@@ -60,6 +70,7 @@ pub fn looks_like_aweme_id(value: &str) -> bool {
 #[derive(Clone)]
 pub struct DouyinResolver {
     page_client: reqwest::Client,
+    probe_client: reqwest::Client,
     redirect_client: reqwest::Client,
     endpoints: Endpoints,
     credentials: CredentialStore,
@@ -128,12 +139,23 @@ impl DouyinResolver {
         extra_douyin_hosts: Vec<String>,
         extra_short_hosts: Vec<String>,
     ) -> Result<Self> {
-        let page_client = build_client(&options, Policy::limited(10))?;
+        let mut allowed_page_hosts = vec![
+            "douyin.com".to_owned(),
+            "iesdouyin.com".to_owned(),
+            "bytedance.com".to_owned(),
+        ];
+        allowed_page_hosts.extend(extra_douyin_hosts.iter().cloned());
+        let page_client = build_client(
+            &options,
+            build_safe_redirect_policy(Some(allowed_page_hosts), 10),
+        )?;
+        let probe_client = build_client(&options, build_safe_redirect_policy(None, 10))?;
         let redirect_client = build_client(&options, Policy::none())?;
         let proxy = options.proxy;
         let credentials = CredentialStore::new(options.config_dir, options.cookies_path);
         Ok(Self {
             page_client,
+            probe_client,
             redirect_client,
             endpoints,
             credentials,
@@ -271,13 +293,10 @@ impl DouyinResolver {
                     false,
                 )
             })?;
-            return url.join(location).map_err(|_| {
-                AppError::new(
-                    "platform.invalid_response",
-                    "douyin redirect contains an invalid URL",
-                    false,
-                )
-            });
+            return validate_redirect_url(url, location, "douyin");
+        }
+        if !status.is_success() && !status.is_redirection() {
+            return Err(AppError::http_status(status));
         }
         Err(AppError::new(
             "platform.short_link_failed",
@@ -291,31 +310,28 @@ impl DouyinResolver {
     }
 
     async fn fetch_media(&self, aweme_id: &str) -> Result<DouyinMedia> {
-        let mut first_error = None;
+        let mut best_error = None;
         for kind in ["video", "note"] {
             match self.fetch_share_page_item(aweme_id, kind).await {
                 Ok(item) => match self.build_media(item, aweme_id).await {
                     Ok(media) if media.is_usable() => return Ok(media),
-                    Ok(_) => remember_first(&mut first_error, no_playable_error()),
-                    Err(error) => remember_first(&mut first_error, error),
+                    Ok(_) => remember_best_error(&mut best_error, no_playable_error()),
+                    Err(error) => remember_best_error(&mut best_error, error),
                 },
-                Err(error) => remember_first(&mut first_error, error),
+                Err(error) => remember_best_error(&mut best_error, error),
             }
         }
         match self.fetch_web_detail_item(aweme_id).await {
             Ok(item) => match self.build_media(item, aweme_id).await {
                 Ok(media) if media.is_usable() => return Ok(media),
-                Ok(_) => remember_first(&mut first_error, no_playable_error()),
-                Err(error) => remember_first(&mut first_error, error),
+                Ok(_) => remember_best_error(&mut best_error, no_playable_error()),
+                Err(error) => remember_best_error(&mut best_error, error),
             },
-            Err(error) => remember_first(&mut first_error, error),
+            Err(error) => remember_best_error(&mut best_error, error),
         }
-        let first = first_error.unwrap_or_else(no_playable_error);
-        Err(AppError::new(
-            first.info.code,
-            format!("douyin item fetch failed: {}", first.info.message),
-            first.info.retryable,
-        ))
+        let mut chosen = best_error.unwrap_or_else(no_playable_error);
+        chosen.info.message = format!("douyin item fetch failed: {}", chosen.info.message);
+        Err(chosen)
     }
 
     async fn fetch_share_page_item(&self, aweme_id: &str, kind: &str) -> Result<Item> {
@@ -343,7 +359,11 @@ impl DouyinResolver {
             .share_base
             .join(&format!("{kind}/{aweme_id}/?app=aweme"))
             .map_err(|_| endpoint_error())?;
-        let explicit_cookie = self.credentials.explicit_cookie_header_for(&url).await?;
+        let explicit_cookie = if self.can_attach_explicit_cookie(&url) {
+            self.credentials.explicit_cookie_header_for(&url).await?
+        } else {
+            None
+        };
         let merged_cookie = merge_cookie_headers(explicit_cookie.as_deref(), cookie);
         let response = self
             .page_client
@@ -352,25 +372,18 @@ impl DouyinResolver {
             .send()
             .await
             .map_err(|error| AppError::http_request(&error))?;
-        match response.status() {
-            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
-                return Err(AppError::new(
-                    "http.rate_limited",
-                    "douyin request was rate limited",
-                    true,
-                ));
-            }
-            status if !status.is_success() => return Err(AppError::http_status(status)),
-            _ => {}
+        if !response.status().is_success() {
+            return Err(AppError::http_status(response.status()));
         }
         let html = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
-        let router = extract_object_after_marker(&html, "window._ROUTER_DATA").map_err(|_| {
-            AppError::new(
-                "platform.router_data_not_found",
-                "douyin router data not found",
-                false,
-            )
-        })?;
+        let router =
+            extract_js_object_after_marker(&html, "window._ROUTER_DATA").ok_or_else(|| {
+                AppError::new(
+                    "platform.router_data_not_found",
+                    "douyin router data not found",
+                    false,
+                )
+            })?;
         let payload: Value = serde_json::from_str(router).map_err(|error| {
             AppError::new(
                 "platform.invalid_response",
@@ -408,7 +421,8 @@ impl DouyinResolver {
             .append_pair("aid", "6383")
             .append_pair("channel", "channel_pc_web");
         let mut headers = web_detail_headers(aweme_id);
-        if let Some(cookie) = self.credentials.explicit_cookie_header_for(&url).await?
+        if self.can_attach_explicit_cookie(&url)
+            && let Some(cookie) = self.credentials.explicit_cookie_header_for(&url).await?
             && let Ok(value) = reqwest::header::HeaderValue::from_str(&cookie)
         {
             headers.insert(reqwest::header::COOKIE, value);
@@ -420,16 +434,8 @@ impl DouyinResolver {
             .send()
             .await
             .map_err(|error| AppError::http_request(&error))?;
-        match response.status() {
-            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS => {
-                return Err(AppError::new(
-                    "http.rate_limited",
-                    "douyin web detail request was rate limited",
-                    true,
-                ));
-            }
-            status if !status.is_success() => return Err(AppError::http_status(status)),
-            _ => {}
+        if !response.status().is_success() {
+            return Err(AppError::http_status(response.status()));
         }
         let text = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
         if text.trim().is_empty() {
@@ -446,7 +452,13 @@ impl DouyinResolver {
                 false,
             )
         })?;
-        let status_code = flexible_i64(payload.get("status_code"));
+        let status_code = parse_i64(payload.get("status_code")).ok_or_else(|| {
+            AppError::new(
+                "platform.invalid_response",
+                "douyin web detail response is missing a valid status_code",
+                false,
+            )
+        })?;
         if status_code != 0 {
             return Err(AppError::new(
                 "platform.remote_error",
@@ -456,7 +468,8 @@ impl DouyinResolver {
                         .unwrap_or_else(|| "unknown error".to_owned())
                 ),
                 false,
-            ));
+            )
+            .with_context("statusCode", status_code));
         }
         if let Some(item) = payload.get("aweme_detail").and_then(Value::as_object)
             && !item.is_empty()
@@ -601,7 +614,7 @@ impl DouyinResolver {
             }
             let url = build_play_url(&self.endpoints.play_base, uri, Some(ratio));
             let Ok(response) = self
-                .page_client
+                .probe_client
                 .get(url.clone())
                 .headers(download_headers())
                 .header(RANGE, "bytes=0-1")
@@ -659,6 +672,16 @@ impl DouyinResolver {
     fn is_short_host(&self, host: &str) -> bool {
         host == "v.douyin.com" || self.extra_short_hosts.iter().any(|allowed| host == allowed)
     }
+
+    fn can_attach_explicit_cookie(&self, url: &Url) -> bool {
+        url.scheme() == "https"
+            || url.host_str().is_some_and(|host| {
+                let lower = host.to_ascii_lowercase();
+                self.extra_douyin_hosts
+                    .iter()
+                    .any(|allowed| allowed == &lower)
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -700,7 +723,7 @@ struct DouyinStream {
 struct DouyinImage {
     index: usize,
     urls: Vec<String>,
-    video_url: Option<String>,
+    video_urls: Vec<String>,
     width: Option<u32>,
     height: Option<u32>,
 }
@@ -813,20 +836,21 @@ impl DouyinMedia {
                     format!(
                         "{}.{}",
                         self.file_stem(),
-                        extension_from_url(&stream.urls[0], "mp4")
+                        extension_from_media_url(&stream.urls[0], "mp4")
                     )
                 });
-                (
-                    vec![DownloadTask::File {
-                        id: self.id.clone(),
-                        sources: download_sources(&stream.urls),
-                        output: OutputSpec { relative_path },
-                    }],
-                    None,
-                )
+                let tasks = vec![DownloadTask::File {
+                    id: self.id.clone(),
+                    sources: download_sources(&stream.urls),
+                    output: OutputSpec { relative_path },
+                }];
+                let expires_at = earliest_task_expiry(&tasks, now);
+                (tasks, expires_at)
             }
             DouyinMediaKind::Album { images } => {
-                (self.create_album_tasks(images, selection)?, None)
+                let tasks = self.create_album_tasks(images, selection)?;
+                let expires_at = earliest_task_expiry(&tasks, now);
+                (tasks, expires_at)
             }
             DouyinMediaKind::CommentImages {
                 images,
@@ -883,23 +907,30 @@ impl DouyinMedia {
         });
         let headers = comment_download_headers();
         let stem = format!("{}_comments", self.file_stem());
+        let mut seen_ids = HashSet::new();
+        let mut seen_names = HashSet::new();
 
         let tasks = match selection.album_output {
             AlbumOutput::Zip => {
                 let entries = selected
                     .iter()
-                    .map(|(idx, img)| ArchiveEntry {
-                        id: format!("comment-{}", idx + 1),
-                        path: comment_image_filename(*idx, img),
-                        sources: img
-                            .urls
-                            .iter()
-                            .map(|url| DownloadSource {
-                                url: url.clone(),
-                                headers: headers.clone(),
-                                auth_ref: None,
-                            })
-                            .collect(),
+                    .map(|(_, img)| {
+                        let entry_id = unique_token(comment_image_stable_id(img), &mut seen_ids);
+                        let filename =
+                            unique_filename(comment_image_filename(img), &mut seen_names);
+                        ArchiveEntry {
+                            id: entry_id,
+                            path: filename,
+                            sources: img
+                                .urls
+                                .iter()
+                                .map(|url| DownloadSource {
+                                    url: url.clone(),
+                                    headers: headers.clone(),
+                                    auth_ref: None,
+                                })
+                                .collect(),
+                        }
                     })
                     .collect::<Vec<_>>();
                 let relative_path = selection
@@ -916,23 +947,25 @@ impl DouyinMedia {
                 let directory = selection.output.clone().unwrap_or(stem);
                 selected
                     .iter()
-                    .map(|(idx, img)| DownloadTask::File {
-                        id: format!("{}:comment-{}", self.id, idx + 1),
-                        sources: img
-                            .urls
-                            .iter()
-                            .map(|url| DownloadSource {
-                                url: url.clone(),
-                                headers: headers.clone(),
-                                auth_ref: None,
-                            })
-                            .collect(),
-                        output: OutputSpec {
-                            relative_path: format!(
-                                "{directory}/{}",
-                                comment_image_filename(*idx, img)
-                            ),
-                        },
+                    .map(|(_, img)| {
+                        let entry_id = unique_token(comment_image_stable_id(img), &mut seen_ids);
+                        let filename =
+                            unique_filename(comment_image_filename(img), &mut seen_names);
+                        DownloadTask::File {
+                            id: format!("{}:{entry_id}", self.id),
+                            sources: img
+                                .urls
+                                .iter()
+                                .map(|url| DownloadSource {
+                                    url: url.clone(),
+                                    headers: headers.clone(),
+                                    auth_ref: None,
+                                })
+                                .collect(),
+                            output: OutputSpec {
+                                relative_path: format!("{directory}/{filename}"),
+                            },
+                        }
                     })
                     .collect()
             }
@@ -999,6 +1032,7 @@ impl DouyinMedia {
             .collect::<Vec<_>>()
             .join("_"),
             &self.id,
+            MAX_STEM_BYTES,
         )
     }
 }
@@ -1008,16 +1042,19 @@ fn append_archive_entries(entries: &mut Vec<ArchiveEntry>, image: &DouyinImage) 
     if let Some(url) = image.urls.first() {
         entries.push(ArchiveEntry {
             id: format!("image-{}", image.index + 1),
-            path: format!("{prefix}.{}", extension_from_url(url, "jpg")),
+            path: format!("{prefix}.{}", extension_from_media_url(url, "jpg")),
             sources: download_sources(&image.urls),
         });
     }
-    if let Some(url) = image.video_url.as_deref() {
+    if let Some(first_video) = image.video_urls.first() {
         let suffix = if image.urls.is_empty() { "" } else { "_video" };
         entries.push(ArchiveEntry {
             id: format!("image-{}-video", image.index + 1),
-            path: format!("{prefix}{suffix}.{}", extension_from_url(url, "mp4")),
-            sources: single_download_source(url),
+            path: format!(
+                "{prefix}{suffix}.{}",
+                extension_from_media_url(first_video, "mp4")
+            ),
+            sources: download_sources(&image.video_urls),
         });
     }
 }
@@ -1034,19 +1071,22 @@ fn append_file_tasks(
             id: format!("{media_id}:image-{}", image.index + 1),
             sources: download_sources(&image.urls),
             output: OutputSpec {
-                relative_path: format!("{directory}/{prefix}.{}", extension_from_url(url, "jpg")),
+                relative_path: format!(
+                    "{directory}/{prefix}.{}",
+                    extension_from_media_url(url, "jpg")
+                ),
             },
         });
     }
-    if let Some(url) = image.video_url.as_deref() {
+    if let Some(first_video) = image.video_urls.first() {
         let suffix = if image.urls.is_empty() { "" } else { "_video" };
         tasks.push(DownloadTask::File {
             id: format!("{media_id}:image-{}-video", image.index + 1),
-            sources: single_download_source(url),
+            sources: download_sources(&image.video_urls),
             output: OutputSpec {
                 relative_path: format!(
                     "{directory}/{prefix}{suffix}.{}",
-                    extension_from_url(url, "mp4")
+                    extension_from_media_url(first_video, "mp4")
                 ),
             },
         });
@@ -1096,7 +1136,7 @@ fn parse_streams(video: &Item) -> Vec<DouyinStream> {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let urls = direct_video_urls(string_array(play_addr.get("url_list")));
+        let urls = direct_video_urls(no_watermark_urls(string_array(play_addr.get("url_list"))));
         if !urls.is_empty() {
             let width = positive_u32(play_addr.get("width")).or(fallback_width);
             let height = positive_u32(play_addr.get("height")).or(fallback_height);
@@ -1141,15 +1181,15 @@ fn parse_images(item: &Item, play_base: &Url) -> Result<Vec<DouyinImage>> {
                 .into_iter()
                 .filter(|url| !looks_video_url(url)),
         );
-        let urls = unique_strings(urls);
-        let video_url = extract_image_video_url(image, play_base);
-        if urls.is_empty() && video_url.is_none() {
+        let urls = prioritize_image_urls(sanitize_media_urls(urls));
+        let video_urls = extract_image_video_urls(image, play_base);
+        if urls.is_empty() && video_urls.is_empty() {
             continue;
         }
         images.push(DouyinImage {
             index: images.len(),
             urls,
-            video_url,
+            video_urls,
             width: positive_u32(image.get("width")),
             height: positive_u32(image.get("height")),
         });
@@ -1157,45 +1197,47 @@ fn parse_images(item: &Item, play_base: &Url) -> Result<Vec<DouyinImage>> {
     Ok(images)
 }
 
-fn extract_image_video_url(image: &Item, play_base: &Url) -> Option<String> {
+fn extract_image_video_urls(image: &Item, play_base: &Url) -> Vec<String> {
     let play_addr = image
         .get("video")
         .and_then(Value::as_object)
         .and_then(|video| video.get("play_addr"))
         .and_then(Value::as_object);
-    if let Some(url) = play_addr
+    if let Some(urls) = play_addr
         .and_then(|play_addr| play_addr.get("url_list"))
-        .map(|value| string_array(Some(value)))
-        .and_then(|urls| no_watermark_urls(urls).into_iter().next())
+        .map(|value| no_watermark_urls(string_array(Some(value))))
+        .filter(|urls| !urls.is_empty())
     {
-        return Some(url);
+        return urls;
     }
-    if let Some(url) = no_watermark_urls(
+    let download_video_urls = no_watermark_urls(
         string_array(image.get("download_url_list"))
             .into_iter()
             .filter(|url| looks_video_url(url))
             .collect(),
-    )
-    .into_iter()
-    .next()
-    {
-        return Some(url);
+    );
+    if !download_video_urls.is_empty() {
+        return download_video_urls;
     }
     let uri = play_addr
         .and_then(|play_addr| string_value(play_addr.get("uri")))
         .unwrap_or_default();
-    (!uri.is_empty()).then(|| {
-        build_play_url(
-            play_base,
-            &uri,
-            resolution_key(
-                positive_u32(image.get("width")),
-                positive_u32(image.get("height")),
+    if uri.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            build_play_url(
+                play_base,
+                &uri,
+                resolution_key(
+                    positive_u32(image.get("width")),
+                    positive_u32(image.get("height")),
+                )
+                .as_deref(),
             )
-            .as_deref(),
-        )
-        .to_string()
-    })
+            .to_string(),
+        ]
+    }
 }
 
 fn pick_stream<'a>(streams: &'a [DouyinStream], quality: &str) -> Result<&'a DouyinStream> {
@@ -1286,29 +1328,94 @@ fn select_comment_images<'a>(
         .collect()
 }
 
-fn comment_image_filename(index: usize, img: &DouyinCommentImage) -> String {
-    let role = if img.is_author { "author" } else { "user" };
-    let dims = match (img.width, img.height) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => format!("_{w}x{h}"),
-        _ => String::new(),
-    };
+fn comment_image_cid_part(img: &DouyinCommentImage) -> String {
     let safe_cid = img
         .comment_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(32)
         .collect::<String>();
-    let cid_part = if safe_cid.is_empty() {
+    if safe_cid.is_empty() {
         "comment".to_owned()
     } else {
         safe_cid
-    };
-    let ext = extension_from_url(&img.urls[0], "jpg");
+    }
+}
+
+fn comment_image_identity_hash(img: &DouyinCommentImage) -> String {
+    let canonical = img
+        .uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            img.urls
+                .first()
+                .and_then(|raw| Url::parse(raw).ok())
+                .map(|url| url.path().to_owned())
+                .or_else(|| img.urls.first().cloned())
+                .unwrap_or_default()
+        });
+    let digest = Sha256::digest(canonical.as_bytes());
     format!(
-        "{:02}_{role}{dims}_digg{}_{cid_part}.{ext}",
-        index + 1,
-        img.digg_count
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
     )
+}
+
+fn comment_image_stable_id(img: &DouyinCommentImage) -> String {
+    format!(
+        "comment-{}-{}",
+        comment_image_cid_part(img),
+        comment_image_identity_hash(img)
+    )
+}
+
+fn comment_image_filename(img: &DouyinCommentImage) -> String {
+    let role = if img.is_author { "author" } else { "user" };
+    let dims = match (img.width, img.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => format!("_{w}x{h}"),
+        _ => String::new(),
+    };
+    let cid_part = comment_image_cid_part(img);
+    let hash8 = comment_image_identity_hash(img);
+    let ext = extension_from_media_url(&img.urls[0], "jpg");
+    format!("{cid_part}_{role}{dims}_{hash8}.{ext}")
+}
+
+fn unique_token(base: String, seen: &mut HashSet<String>) -> String {
+    if seen.insert(base.clone()) {
+        return base;
+    }
+    for n in 2..=10_000 {
+        let candidate = format!("{base}-{n}");
+        if seen.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn unique_filename(base: String, seen: &mut HashSet<String>) -> String {
+    let key = base.to_ascii_lowercase();
+    if seen.insert(key) {
+        return base;
+    }
+    let (stem, ext) = match base.rsplit_once('.') {
+        Some((s, e)) => (s, Some(e)),
+        None => (base.as_str(), None),
+    };
+    for n in 2..=10_000 {
+        let candidate = match ext {
+            Some(ext) => format!("{stem}_{n}.{ext}"),
+            None => format!("{stem}_{n}"),
+        };
+        if seen.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    }
+    base
 }
 
 fn extract_author_from_share_text(input: &str) -> Option<String> {
@@ -1335,8 +1442,7 @@ fn sort_streams(mut streams: Vec<DouyinStream>) -> Vec<DouyinStream> {
             .iter_mut()
             .find(|existing| existing.id.eq_ignore_ascii_case(&stream.id))
         {
-            existing.urls =
-                unique_strings(existing.urls.iter().chain(&stream.urls).cloned().collect());
+            existing.urls = sanitize_media_urls(existing.urls.iter().chain(&stream.urls).cloned());
         } else {
             output.push(stream);
         }
@@ -1354,17 +1460,14 @@ fn pick_download_urls(urls: Vec<String>) -> Vec<String> {
 }
 
 fn direct_video_urls(urls: Vec<String>) -> Vec<String> {
-    unique_strings(urls)
+    sanitize_media_urls(urls)
         .into_iter()
         .filter(|url| is_direct_video_url(url))
         .collect()
 }
 
 fn no_watermark_urls(urls: Vec<String>) -> Vec<String> {
-    unique_strings(urls)
-        .into_iter()
-        .map(|url| url.replace("playwm", "play"))
-        .collect()
+    sanitize_media_urls(urls.into_iter().map(|url| url.replace("playwm", "play")))
 }
 
 fn is_direct_video_url(value: &str) -> bool {
@@ -1461,12 +1564,32 @@ fn download_sources(urls: &[String]) -> Vec<DownloadSource> {
         .collect()
 }
 
-fn single_download_source(url: &str) -> Vec<DownloadSource> {
-    vec![DownloadSource {
-        url: url.to_owned(),
-        headers: download_header_map(),
-        auth_ref: None,
-    }]
+fn earliest_task_expiry(tasks: &[DownloadTask], now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let mut earliest: Option<OffsetDateTime> = None;
+    for task in tasks {
+        let urls: Vec<&str> = match task {
+            DownloadTask::File { sources, .. } => sources.iter().map(|s| s.url.as_str()).collect(),
+            DownloadTask::Archive { entries, .. } => entries
+                .iter()
+                .flat_map(|entry| entry.sources.iter().map(|s| s.url.as_str()))
+                .collect(),
+            DownloadTask::Mux { tracks, .. } => tracks
+                .iter()
+                .flat_map(|track| track.sources.iter().map(|s| s.url.as_str()))
+                .collect(),
+        };
+        for url in urls {
+            if let Some(exp) = extract_url_expiry(url)
+                && exp > now
+            {
+                earliest = Some(match earliest {
+                    Some(current) => current.min(exp),
+                    None => exp,
+                });
+            }
+        }
+    }
+    earliest
 }
 
 fn download_header_map() -> BTreeMap<String, String> {
@@ -1549,62 +1672,6 @@ fn web_detail_headers(aweme_id: &str) -> reqwest::header::HeaderMap {
     headers
 }
 
-async fn read_limited_text(response: Response, limit: usize) -> Result<String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(response_too_large(limit));
-    }
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| AppError::http_request(&error))?;
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(response_too_large(limit));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn extract_object_after_marker<'a>(html: &'a str, marker: &str) -> Result<&'a str> {
-    let marker_index = html.find(marker).ok_or_else(router_item_error)?;
-    let start = html[marker_index..]
-        .find('{')
-        .map(|index| marker_index + index)
-        .ok_or_else(router_item_error)?;
-    let bytes = html.as_bytes();
-    let mut depth = 0_u32;
-    let mut in_string = false;
-    let mut escape = false;
-    for index in start..bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            if escape {
-                escape = false;
-            } else if byte == b'\\' {
-                escape = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(&html[start..=index]);
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(router_item_error())
-}
-
 fn build_client(options: &ResolveOptions, redirect: Policy) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .timeout(options.timeout)
@@ -1615,10 +1682,7 @@ fn build_client(options: &ResolveOptions, redirect: Policy) -> Result<reqwest::C
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        builder = builder.proxy(
-            reqwest::Proxy::all(proxy)
-                .map_err(|_| AppError::new("proxy.invalid", "invalid proxy URL", false))?,
-        );
+        builder = builder.proxy(crate::build_proxy(proxy)?);
     }
     builder
         .build()
@@ -1688,7 +1752,9 @@ fn string_value(value: Option<&Value>) -> Option<String> {
 }
 
 fn first_url(value: Option<&Value>) -> Option<String> {
-    string_array(value).into_iter().next()
+    string_array(value)
+        .into_iter()
+        .find_map(|raw| sanitize_media_url(&raw))
 }
 
 fn positive_u32(value: Option<&Value>) -> Option<u32> {
@@ -1704,25 +1770,20 @@ fn positive_u64(value: Option<&Value>) -> Option<u64> {
     (value > 0).then_some(value)
 }
 
-fn flexible_i64(value: Option<&Value>) -> i64 {
+fn parse_i64(value: Option<&Value>) -> Option<i64> {
     match value {
-        Some(Value::Number(value)) => value.as_i64().unwrap_or_default(),
-        Some(Value::String(value)) => value.trim().parse().unwrap_or_default(),
-        _ => 0,
+        Some(Value::Number(value)) => value.as_i64(),
+        Some(Value::String(value)) => value.trim().parse().ok(),
+        _ => None,
     }
+}
+
+fn flexible_i64(value: Option<&Value>) -> i64 {
+    parse_i64(value).unwrap_or_default()
 }
 
 fn positive_dimension(value: u32) -> Option<u32> {
     (value > 0).then_some(value)
-}
-
-fn unique_strings(values: Vec<String>) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    values
-        .into_iter()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty() && seen.insert(value.clone()))
-        .collect()
 }
 
 fn first_non_empty<const N: usize>(values: [Option<&str>; N]) -> String {
@@ -1735,55 +1796,31 @@ fn first_non_empty<const N: usize>(values: [Option<&str>; N]) -> String {
         .to_owned()
 }
 
-fn safe_file_stem(value: &str, fallback: &str) -> String {
-    let mut output = String::new();
-    let mut previous_space = false;
-    for ch in value.chars() {
-        let replacement = if ch.is_control()
-            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        {
-            '_'
-        } else if ch.is_whitespace() {
-            ' '
-        } else {
-            ch
-        };
-        if replacement == ' ' {
-            if previous_space {
-                continue;
-            }
-            previous_space = true;
-        } else {
-            previous_space = false;
-        }
-        output.push(replacement);
-        if output.chars().count() >= 120 {
-            break;
-        }
+fn error_priority(error: &AppError) -> u8 {
+    if error.info.retryable || error.info.code == "http.rate_limited" {
+        return 4;
     }
-    let output = output.trim().trim_end_matches([' ', '.']).to_owned();
-    if output.is_empty() {
-        fallback.to_owned()
-    } else {
-        output
+    if error.info.code == "auth.required" || error.info.code == "http.forbidden" {
+        return 3;
     }
+    if error.info.code == "platform.no_streams" {
+        return 2;
+    }
+    if matches!(
+        error.info.code.as_str(),
+        "platform.remote_error" | "platform.not_found" | "http.not_found" | "http.gone"
+    ) {
+        return 1;
+    }
+    0
 }
 
-fn extension_from_url(value: &str, fallback: &str) -> String {
-    Url::parse(value)
-        .ok()
-        .and_then(|url| {
-            std::path::Path::new(url.path())
-                .extension()
-                .and_then(|value| value.to_str())
-                .filter(|value| !value.is_empty() && value.len() <= 8)
-                .map(str::to_ascii_lowercase)
-        })
-        .unwrap_or_else(|| fallback.to_owned())
-}
-
-fn remember_first(slot: &mut Option<AppError>, error: AppError) {
-    if slot.is_none() {
+fn remember_best_error(slot: &mut Option<AppError>, error: AppError) {
+    let replace = match slot.as_ref() {
+        None => true,
+        Some(existing) => error_priority(&error) > error_priority(existing),
+    };
+    if replace {
         *slot = Some(error);
     }
 }
@@ -1802,15 +1839,6 @@ fn router_item_error() -> AppError {
         "douyin item not found in router data",
         false,
     )
-}
-
-fn response_too_large(limit: usize) -> AppError {
-    AppError::new(
-        "platform.response_too_large",
-        "platform response exceeded the configured size limit",
-        false,
-    )
-    .with_context("maximum", limit)
 }
 
 fn endpoint_error() -> AppError {
@@ -1850,13 +1878,6 @@ fn trim_url(value: &str) -> &str {
                 | '】'
         )
     })
-}
-
-fn domain_matches(host: &str, allowed: &str) -> bool {
-    host == allowed
-        || host
-            .strip_suffix(allowed)
-            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 fn url_regex() -> &'static Regex {

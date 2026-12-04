@@ -129,7 +129,7 @@ async fn exposes_qr_login_without_adding_a_fifth_top_level_verb() {
     assert!(auth.contains("sess/data"));
     let logout =
         Cli::try_parse_from(["easydl", "execute", "--bilibili-auth", "logout", "--json"]).unwrap();
-    assert!(run(logout, context).await.unwrap());
+    assert!(run(logout, context.clone()).await.unwrap());
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(
             &tokio::fs::read_to_string(config.path().join("auth.json"))
@@ -139,6 +139,23 @@ async fn exposes_qr_login_without_adding_a_fifth_top_level_verb() {
         .unwrap(),
         json!({})
     );
+
+    // Regression: `--bilibili-auth wait` must accept `--auth-interval-ms` and `--auth-timeout-seconds`.
+    let wait = Cli::try_parse_from([
+        "easydl",
+        "execute",
+        "--bilibili-auth",
+        "wait",
+        "--auth-session",
+        "wait_key",
+        "--auth-interval-ms",
+        "1",
+        "--auth-timeout-seconds",
+        "5",
+        "--json",
+    ])
+    .unwrap();
+    assert!(run(wait, context).await.unwrap());
 }
 
 #[tokio::test]

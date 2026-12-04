@@ -6,7 +6,7 @@ use std::{
 use futures_util::{StreamExt, stream};
 use regex::Regex;
 use reqwest::{
-    Response, StatusCode,
+    StatusCode,
     header::{CONTENT_TYPE, LOCATION},
     redirect::Policy,
 };
@@ -23,7 +23,12 @@ use crate::{
         QualityChoice, SCHEMA_VERSION,
     },
     errors::{AppError, Result},
-    platforms::{AlbumOutput, PlanSelection, ResolveOptions},
+    platforms::{
+        AlbumOutput, PlanSelection, ResolveOptions, build_safe_redirect_policy, domain_matches,
+        extension_from_media_url, extract_js_object_after_marker, extract_url_expiry,
+        read_limited_text, safe_file_stem, sanitize_media_url, sanitize_media_urls,
+        validate_redirect_url,
+    },
 };
 
 const DEFAULT_BASE_URL: &str = "https://www.xiaohongshu.com/";
@@ -34,9 +39,10 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const MAX_NOTE_HTML_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SHORT_HTML_BYTES: usize = 256 * 1024;
 const MAX_IMAGES: usize = 10_000;
+const MAX_STEM_BYTES: usize = 160;
 const ORIGINAL_IMAGE_PROBE_CONCURRENCY: usize = 6;
 
-pub fn matches(input: &str) -> bool {
+pub fn matches_url(input: &str) -> bool {
     static HOST: OnceLock<Regex> = OnceLock::new();
     HOST.get_or_init(|| {
         Regex::new(
@@ -45,7 +51,10 @@ pub fn matches(input: &str) -> bool {
         .expect("valid xiaohongshu host regex")
     })
     .is_match(input)
-        || looks_like_note_id(input.trim())
+}
+
+pub fn matches(input: &str) -> bool {
+    matches_url(input) || looks_like_note_id(input.trim())
 }
 
 pub fn looks_like_note_id(value: &str) -> bool {
@@ -88,14 +97,36 @@ impl XiaohongshuResolver {
                 false,
             )
         })?;
-        if !matches!(base_url.scheme(), "http" | "https") || base_url.host_str().is_none() {
+        if !matches!(base_url.scheme(), "http" | "https")
+            || base_url.host_str().is_none()
+            || !base_url.username().is_empty()
+            || base_url.password().is_some()
+        {
             return Err(AppError::new(
                 "platform.configuration",
                 "xiaohongshu base URL must be an HTTP URL with a host",
                 false,
             ));
         }
-        let page_client = build_client(&options, Policy::limited(10))?;
+        let base_host = base_url.host_str().unwrap().to_ascii_lowercase();
+        let extra_xhs_hosts = if domain_matches(&base_host, "xiaohongshu.com")
+            || domain_matches(&base_host, "rednote.com")
+        {
+            Vec::new()
+        } else {
+            vec![base_host]
+        };
+        let extra_short_hosts: Vec<String> = short_hosts
+            .iter()
+            .map(|host| host.trim().to_ascii_lowercase())
+            .filter(|host| !host.is_empty())
+            .collect();
+        let mut allowed_page_hosts = vec!["xiaohongshu.com".to_owned(), "rednote.com".to_owned()];
+        allowed_page_hosts.extend(extra_xhs_hosts.iter().cloned());
+        let page_client = build_client(
+            &options,
+            build_safe_redirect_policy(Some(allowed_page_hosts), 10),
+        )?;
         let redirect_client = build_client(&options, Policy::none())?;
         let credentials = CredentialStore::new(options.config_dir, options.cookies_path);
         Ok(Self {
@@ -103,12 +134,8 @@ impl XiaohongshuResolver {
             redirect_client,
             original_image_base: None,
             credentials,
-            extra_xhs_hosts: vec![base_url.host_str().unwrap().to_ascii_lowercase()],
-            extra_short_hosts: short_hosts
-                .iter()
-                .map(|host| host.trim().to_ascii_lowercase())
-                .filter(|host| !host.is_empty())
-                .collect(),
+            extra_xhs_hosts,
+            extra_short_hosts,
             base_url,
         })
     }
@@ -220,11 +247,25 @@ impl XiaohongshuResolver {
     }
 
     async fn resolve_short_link(&self, url: &Url) -> Result<Url> {
-        let mut candidates = vec![url.clone()];
-        if url.scheme() == "http" {
+        let mut candidates = Vec::with_capacity(2);
+        let is_extra_host = url.host_str().is_some_and(|host| {
+            let lower = host.to_ascii_lowercase();
+            self.extra_short_hosts.iter().any(|h| h == &lower)
+                || self.extra_xhs_hosts.iter().any(|h| h == &lower)
+        });
+        if url.scheme() == "http" && !is_extra_host {
             let mut secure = url.clone();
             if secure.set_scheme("https").is_ok() {
                 candidates.push(secure);
+            }
+            candidates.push(url.clone());
+        } else {
+            candidates.push(url.clone());
+            if url.scheme() == "http" {
+                let mut secure = url.clone();
+                if secure.set_scheme("https").is_ok() {
+                    candidates.push(secure);
+                }
             }
         }
         let mut last_error = None;
@@ -242,7 +283,14 @@ impl XiaohongshuResolver {
             )
         });
         Err(AppError::new(
-            "platform.short_link_failed",
+            if matches!(
+                last.info.code.as_str(),
+                "http.rate_limited" | "http.timeout" | "http.not_found" | "http.gone"
+            ) {
+                last.info.code.clone()
+            } else {
+                "platform.short_link_failed".to_owned()
+            },
             format!("xiaohongshu short link resolution failed: {last}"),
             last.info.retryable,
         )
@@ -259,7 +307,9 @@ impl XiaohongshuResolver {
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             )
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
-        if let Some(cookie) = self.credentials.explicit_cookie_header_for(url).await? {
+        if self.can_attach_explicit_cookie(url)
+            && let Some(cookie) = self.credentials.explicit_cookie_header_for(url).await?
+        {
             request = request.header("Cookie", cookie);
         }
         let response = request
@@ -277,26 +327,38 @@ impl XiaohongshuResolver {
                     false,
                 )
             })?;
-            return url.join(location).map_err(|_| {
-                AppError::new(
-                    "platform.invalid_response",
-                    "xiaohongshu redirect contains an invalid URL",
-                    false,
-                )
-            });
+            return validate_redirect_url(url, location, "xiaohongshu");
+        }
+        if !status.is_success() && !status.is_redirection() {
+            return Err(AppError::http_status(status));
         }
 
         let html = html_unescape(&read_limited_text(response, MAX_SHORT_HTML_BYTES).await?);
+        let mut fallback_xhs_url = None;
         for candidate in url_regex().find_iter(&html) {
-            let Ok(url) = Url::parse(trim_url(candidate.as_str())) else {
+            let Ok(candidate_url) = Url::parse(trim_url(candidate.as_str())) else {
                 continue;
             };
-            if url
+            if !matches!(candidate_url.scheme(), "http" | "https")
+                || !candidate_url.username().is_empty()
+                || candidate_url.password().is_some()
+            {
+                continue;
+            }
+            if candidate_url
                 .host_str()
                 .is_some_and(|host| self.is_xhs_host(&host.to_ascii_lowercase()))
             {
-                return Ok(url);
+                if note_id_from_url(&candidate_url).is_some() {
+                    return Ok(candidate_url);
+                }
+                if fallback_xhs_url.is_none() {
+                    fallback_xhs_url = Some(candidate_url);
+                }
             }
+        }
+        if let Some(found) = fallback_xhs_url {
+            return Ok(found);
         }
         Err(AppError::new(
             "platform.short_link_failed",
@@ -324,10 +386,11 @@ impl XiaohongshuResolver {
             )
             .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
             .header("Cache-Control", "max-age=0");
-        if let Some(cookie) = self
-            .credentials
-            .explicit_cookie_header_for(&note_url)
-            .await?
+        if self.can_attach_explicit_cookie(&note_url)
+            && let Some(cookie) = self
+                .credentials
+                .explicit_cookie_header_for(&note_url)
+                .await?
         {
             request = request.header("Cookie", cookie);
         }
@@ -354,36 +417,58 @@ impl XiaohongshuResolver {
             _ => {}
         }
         let html = read_limited_text(response, MAX_NOTE_HTML_BYTES).await?;
-        if html.contains("当前笔记暂时无法浏览") || html.contains("error_code") {
-            return Err(AppError::new(
-                "auth.required",
-                "xiaohongshu note is blocked or requires login",
-                false,
-            ));
-        }
-        let state = extract_object_after_marker(&html, "window.__INITIAL_STATE__")?;
-        let state: InitialState =
-            serde_json::from_str(&normalize_js_json(state)).map_err(|error| {
-                AppError::new(
-                    "platform.invalid_response",
-                    format!("invalid xiaohongshu initial state: {error}"),
-                    false,
-                )
-            })?;
-        let note = lookup_note(state, &input.note_id).ok_or_else(|| {
-            AppError::new(
-                "platform.not_found",
-                "xiaohongshu note was not found in the initial state",
-                false,
-            )
-        })?;
+        let parsed_note = extract_js_object_after_marker(&html, "window.__INITIAL_STATE__")
+            .ok_or_else(initial_state_error)
+            .and_then(|state| {
+                serde_json::from_str::<InitialState>(&normalize_js_json(state)).map_err(|error| {
+                    AppError::new(
+                        "platform.invalid_response",
+                        format!("invalid xiaohongshu initial state: {error}"),
+                        false,
+                    )
+                })
+            })
+            .and_then(|state| {
+                lookup_note(state, &input.note_id).ok_or_else(|| {
+                    AppError::new(
+                        "platform.not_found",
+                        "xiaohongshu note was not found in the initial state",
+                        false,
+                    )
+                })
+            });
+        let note = match parsed_note {
+            Ok(note) => note,
+            Err(error) => {
+                if html.contains("当前笔记暂时无法浏览") || html.contains("error_code") {
+                    return Err(AppError::new(
+                        "auth.required",
+                        "xiaohongshu note is blocked or requires login",
+                        false,
+                    ));
+                }
+                return Err(error);
+            }
+        };
         XiaohongshuMedia::from_note(
             input.note_id,
             note,
             note_url.to_string(),
-            self.page_client.clone(),
+            self.redirect_client.clone(),
             self.original_image_base.clone(),
         )
+    }
+
+    fn can_attach_explicit_cookie(&self, url: &Url) -> bool {
+        url.scheme() == "https"
+            || url.host_str().is_some_and(|host| {
+                let lower = host.to_ascii_lowercase();
+                self.extra_xhs_hosts.iter().any(|allowed| allowed == &lower)
+                    || self
+                        .extra_short_hosts
+                        .iter()
+                        .any(|allowed| allowed == &lower)
+            })
     }
 
     fn is_acceptable_host(&self, host: &str) -> bool {
@@ -413,10 +498,7 @@ fn build_client(options: &ResolveOptions, redirect: Policy) -> Result<reqwest::C
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        builder = builder.proxy(
-            reqwest::Proxy::all(proxy)
-                .map_err(|_| AppError::new("proxy.invalid", "invalid proxy URL", false))?,
-        );
+        builder = builder.proxy(crate::build_proxy(proxy)?);
     }
     builder
         .build()
@@ -448,7 +530,7 @@ struct XhsImage {
     token: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
-    live_photo_url: Option<String>,
+    live_photo_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +580,7 @@ impl XiaohongshuMedia {
         let images = parse_images(&note)?;
         let streams = parse_video_streams(&note);
         let image_cover = images.first().and_then(|image| image.urls.first().cloned());
+        let cover_from_note = note.cover.as_deref().and_then(sanitize_media_url);
         let note_type = note
             .note_type
             .as_deref()
@@ -513,11 +596,11 @@ impl XiaohongshuMedia {
             }
             (
                 XiaohongshuMediaKind::Video { streams },
-                note.cover.clone().or(image_cover),
+                cover_from_note.or(image_cover),
             )
         } else if !images.is_empty() {
             // imageList URLs are the downloadable originals, so they stay private to the planner.
-            (XiaohongshuMediaKind::Album { images }, note.cover.clone())
+            (XiaohongshuMediaKind::Album { images }, cover_from_note)
         } else {
             return Err(AppError::new(
                 "platform.no_media",
@@ -594,6 +677,7 @@ impl XiaohongshuMedia {
     }
 
     pub async fn create_plan(&self, selection: &PlanSelection) -> Result<DownloadPlan> {
+        let now = OffsetDateTime::now_utc();
         let tasks = match &self.kind {
             XiaohongshuMediaKind::Video { streams } => {
                 let stream = pick_stream(streams, selection.quality.as_deref().unwrap_or("best"))?;
@@ -601,7 +685,7 @@ impl XiaohongshuMedia {
                     format!(
                         "{}.{}",
                         self.file_stem(),
-                        extension_from_url(&stream.urls[0], "mp4")
+                        extension_from_media_url(&stream.urls[0], "mp4")
                     )
                 });
                 vec![DownloadTask::File {
@@ -614,10 +698,11 @@ impl XiaohongshuMedia {
                 self.create_album_tasks(images, selection).await?
             }
         };
+        let expires_at = earliest_task_expiry(&tasks, now);
         let plan = DownloadPlan {
             schema_version: SCHEMA_VERSION,
-            created_at: OffsetDateTime::now_utc(),
-            expires_at: None,
+            created_at: now,
+            expires_at,
             source: PlanSource {
                 platform: "xhs".to_owned(),
                 media_id: self.id.clone(),
@@ -655,11 +740,14 @@ impl XiaohongshuMedia {
                         path: format!("{prefix}.{ext}"),
                         sources: self.download_sources(&urls),
                     });
-                    if let Some(url) = image.live_photo_url.as_deref() {
+                    if let Some(first_live) = image.live_photo_urls.first() {
                         entries.push(ArchiveEntry {
                             id: format!("image-{}-live", image.index + 1),
-                            path: format!("{prefix}_live.{}", extension_from_url(url, "mp4")),
-                            sources: self.single_download_source(url),
+                            path: format!(
+                                "{prefix}_live.{}",
+                                extension_from_media_url(first_live, "mp4")
+                            ),
+                            sources: self.download_sources(&image.live_photo_urls),
                         });
                     }
                 }
@@ -685,14 +773,14 @@ impl XiaohongshuMedia {
                             relative_path: format!("{directory}/{prefix}.{ext}"),
                         },
                     });
-                    if let Some(url) = image.live_photo_url.as_deref() {
+                    if let Some(first_live) = image.live_photo_urls.first() {
                         tasks.push(DownloadTask::File {
                             id: format!("{}:image-{}-live", self.id, image.index + 1),
-                            sources: self.single_download_source(url),
+                            sources: self.download_sources(&image.live_photo_urls),
                             output: OutputSpec {
                                 relative_path: format!(
                                     "{directory}/{prefix}_live.{}",
-                                    extension_from_url(url, "mp4")
+                                    extension_from_media_url(first_live, "mp4")
                                 ),
                             },
                         });
@@ -707,15 +795,16 @@ impl XiaohongshuMedia {
         if let (Some(base), Some(token)) =
             (self.original_image_base.as_ref(), image.token.as_deref())
             && let Ok(candidate) = base.join(token)
+            && candidate.origin() == base.origin()
             && let Some(ext) = self.probe_original_image(&candidate).await
         {
             let mut urls = vec![candidate.to_string()];
             urls.extend(image.urls.iter().cloned());
-            return (unique_strings(urls), ext.to_owned());
+            return (sanitize_media_urls(urls), ext.to_owned());
         }
         (
             image.urls.clone(),
-            extension_from_url(&image.urls[0], "jpg"),
+            extension_from_media_url(&image.urls[0], "jpg"),
         )
     }
 
@@ -736,14 +825,6 @@ impl XiaohongshuMedia {
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())?;
         image_extension_from_content_type(content_type)
-    }
-
-    fn single_download_source(&self, url: &str) -> Vec<DownloadSource> {
-        vec![DownloadSource {
-            url: url.to_owned(),
-            headers: self.download_headers(),
-            auth_ref: None,
-        }]
     }
 
     fn download_sources(&self, urls: &[String]) -> Vec<DownloadSource> {
@@ -776,6 +857,7 @@ impl XiaohongshuMedia {
             .collect::<Vec<_>>()
             .join("_"),
             &self.id,
+            MAX_STEM_BYTES,
         )
     }
 }
@@ -798,26 +880,28 @@ fn parse_images(note: &XhsNote) -> Result<Vec<XhsImage>> {
             image.url.clone().unwrap_or_default(),
         ];
         urls.extend(image.info_list.iter().filter_map(|info| info.url.clone()));
-        let urls = unique_strings(urls);
+        let urls = sanitize_media_urls(urls);
         if urls.is_empty() {
             continue;
         }
         let live_photo = flexible_bool(image.live_photo.as_ref());
         let token = extract_image_token(image, &urls);
+        let live_photo_urls = if live_photo {
+            image
+                .stream
+                .as_ref()
+                .map(|value| extract_media_urls(value, 0))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         images.push(XhsImage {
             index: images.len(),
             urls,
             token,
             width: flexible_u32(image.width.as_ref()),
             height: flexible_u32(image.height.as_ref()),
-            live_photo_url: live_photo
-                .then(|| {
-                    image
-                        .stream
-                        .as_ref()
-                        .and_then(|value| first_media_url(value, 0))
-                })
-                .flatten(),
+            live_photo_urls,
         });
     }
     Ok(images)
@@ -888,7 +972,7 @@ fn parse_video_streams(note: &XhsNote) -> Vec<XhsStream> {
             width: top.and_then(|stream| stream.width),
             height: top.and_then(|stream| stream.height),
             size: None,
-            urls: unique_strings(urls),
+            urls: sanitize_media_urls(urls),
             is_origin: true,
             stream_type: None,
             weight: 0,
@@ -908,7 +992,7 @@ fn parse_stream_candidate(
 ) -> Option<XhsStream> {
     let mut urls = vec![string_value(data.get("masterUrl"))];
     urls.extend(string_list(data.get("backupUrls")));
-    let urls = unique_strings(urls);
+    let urls = sanitize_media_urls(urls);
     if urls.is_empty() {
         return None;
     }
@@ -1014,72 +1098,6 @@ fn select_images<'a>(
             })
         })
         .collect()
-}
-
-async fn read_limited_text(response: Response, limit: usize) -> Result<String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(AppError::new(
-            "platform.response_too_large",
-            "platform response exceeded the configured size limit",
-            false,
-        )
-        .with_context("maximum", limit));
-    }
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| AppError::http_request(&error))?;
-        if bytes.len().saturating_add(chunk.len()) > limit {
-            return Err(AppError::new(
-                "platform.response_too_large",
-                "platform response exceeded the configured size limit",
-                false,
-            )
-            .with_context("maximum", limit));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn extract_object_after_marker<'a>(html: &'a str, marker: &str) -> Result<&'a str> {
-    let marker_index = html.find(marker).ok_or_else(initial_state_error)?;
-    let start = html[marker_index..]
-        .find('{')
-        .map(|index| marker_index + index)
-        .ok_or_else(initial_state_error)?;
-    let bytes = html.as_bytes();
-    let mut depth = 0_u32;
-    let mut in_string = false;
-    let mut escape = false;
-    for index in start..bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            if escape {
-                escape = false;
-            } else if byte == b'\\' {
-                escape = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(&html[start..=index]);
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(initial_state_error())
 }
 
 fn initial_state_error() -> AppError {
@@ -1301,54 +1319,57 @@ fn url_regex() -> &'static Regex {
     URL.get_or_init(|| Regex::new(r#"https?://[^\s<>'"`，。；、）)】]+"#).expect("valid URL regex"))
 }
 
-fn first_media_url(value: &Value, depth: usize) -> Option<String> {
+fn extract_media_urls(value: &Value, depth: usize) -> Vec<String> {
     if depth > 32 {
-        return None;
+        return Vec::new();
     }
-    if let Some(value) = value.as_str() {
-        return (!value.trim().is_empty()).then(|| value.trim().to_owned());
+    if let Some(raw) = value.as_str() {
+        return sanitize_media_url(raw).into_iter().collect();
     }
     if let Some(values) = value.as_array() {
-        return values
-            .iter()
-            .find_map(|value| first_media_url(value, depth + 1));
+        for item in values {
+            let urls = extract_media_urls(item, depth + 1);
+            if !urls.is_empty() {
+                return urls;
+            }
+        }
+        return Vec::new();
     }
-    let record = value.as_object()?;
+    let Some(record) = value.as_object() else {
+        return Vec::new();
+    };
     let mut direct = vec![
         string_value(record.get("masterUrl")),
         string_value(record.get("url")),
     ];
     direct.extend(string_list(record.get("backupUrls")));
-    let direct = unique_strings(direct);
-    if let Some(url) = direct.into_iter().next() {
-        return Some(url);
+    let direct = sanitize_media_urls(direct);
+    if !direct.is_empty() {
+        return direct;
     }
     for key in ["h265", "h264", "av1", "h266", "hevc", "avc"] {
-        if let Some(url) = record
-            .get(key)
-            .and_then(|value| first_media_url(value, depth + 1))
-        {
-            return Some(url);
+        if let Some(child) = record.get(key) {
+            let urls = extract_media_urls(child, depth + 1);
+            if !urls.is_empty() {
+                return urls;
+            }
         }
     }
     let mut keys = record.keys().collect::<Vec<_>>();
     keys.sort();
-    keys.into_iter()
-        .filter(|key| {
-            !matches!(
-                key.as_str(),
-                "masterUrl"
-                    | "url"
-                    | "backupUrls"
-                    | "h265"
-                    | "h264"
-                    | "av1"
-                    | "h266"
-                    | "hevc"
-                    | "avc"
-            )
-        })
-        .find_map(|key| first_media_url(&record[key], depth + 1))
+    for key in keys {
+        if matches!(
+            key.as_str(),
+            "masterUrl" | "url" | "backupUrls" | "h265" | "h264" | "av1" | "h266" | "hevc" | "avc"
+        ) {
+            continue;
+        }
+        let urls = extract_media_urls(&record[key], depth + 1);
+        if !urls.is_empty() {
+            return urls;
+        }
+    }
+    Vec::new()
 }
 
 fn stream_quality_key(quality_name: &str, stream_type: Option<u32>) -> String {
@@ -1393,112 +1414,32 @@ fn stream_type_rank(value: Option<u32>) -> i32 {
     }
 }
 
-fn extension_from_url(value: &str, fallback: &str) -> String {
-    let Ok(url) = Url::parse(value) else {
-        return fallback.to_owned();
-    };
-    let path = url.path();
-    let (base_path, directive) = match path.rsplit_once('!') {
-        Some((base, directive)) => (base, Some(directive)),
-        None => (path, None),
-    };
-    if let Some(ext) = directive.and_then(format_hint_from_token_str) {
-        return ext.to_owned();
-    }
-    if let Some(ext) = std::path::Path::new(base_path)
-        .extension()
-        .and_then(|value| value.to_str())
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= 8
-                && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
-    {
-        return ext.to_ascii_lowercase();
-    }
-    if let Some(ext) = url.query().and_then(format_hint_from_query) {
-        return ext.to_owned();
-    }
-    fallback.to_owned()
-}
-
-fn format_hint_from_token_str(value: &str) -> Option<&'static str> {
-    value
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .find_map(known_media_extension)
-}
-
-fn format_hint_from_query(query: &str) -> Option<&'static str> {
-    let mut segments = query.split(['&', '/', '=']);
-    while let Some(segment) = segments.next() {
-        if segment.eq_ignore_ascii_case("format")
-            && let Some(ext) = segments.next().and_then(known_media_extension)
-        {
-            return Some(ext);
-        }
-    }
-    None
-}
-
-fn known_media_extension(token: &str) -> Option<&'static str> {
-    match token.to_ascii_lowercase().as_str() {
-        "webp" => Some("webp"),
-        "jpg" => Some("jpg"),
-        "jpeg" => Some("jpeg"),
-        "png" => Some("png"),
-        "gif" => Some("gif"),
-        "heic" => Some("heic"),
-        "heif" => Some("heif"),
-        "avif" => Some("avif"),
-        "bmp" => Some("bmp"),
-        "mp4" => Some("mp4"),
-        "mov" => Some("mov"),
-        "webm" => Some("webm"),
-        _ => None,
-    }
-}
-
-fn safe_file_stem(value: &str, fallback: &str) -> String {
-    let mut output = String::new();
-    let mut previous_space = false;
-    for ch in value.chars() {
-        let replacement = if ch.is_control()
-            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        {
-            '_'
-        } else if ch.is_whitespace() {
-            ' '
-        } else {
-            ch
+fn earliest_task_expiry(tasks: &[DownloadTask], now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let mut earliest: Option<OffsetDateTime> = None;
+    for task in tasks {
+        let urls: Vec<&str> = match task {
+            DownloadTask::File { sources, .. } => sources.iter().map(|s| s.url.as_str()).collect(),
+            DownloadTask::Archive { entries, .. } => entries
+                .iter()
+                .flat_map(|entry| entry.sources.iter().map(|s| s.url.as_str()))
+                .collect(),
+            DownloadTask::Mux { tracks, .. } => tracks
+                .iter()
+                .flat_map(|track| track.sources.iter().map(|s| s.url.as_str()))
+                .collect(),
         };
-        if replacement == ' ' {
-            if previous_space {
-                continue;
+        for url in urls {
+            if let Some(exp) = extract_url_expiry(url)
+                && exp > now
+            {
+                earliest = Some(match earliest {
+                    Some(current) => current.min(exp),
+                    None => exp,
+                });
             }
-            previous_space = true;
-        } else {
-            previous_space = false;
-        }
-        output.push(replacement);
-        if output.chars().count() >= 120 {
-            break;
         }
     }
-    let output = output.trim().trim_end_matches([' ', '.']).to_owned();
-    if output.is_empty() {
-        fallback.to_owned()
-    } else {
-        output
-    }
-}
-
-fn unique_strings(values: Vec<String>) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    values
-        .into_iter()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty() && seen.insert(value.clone()))
-        .collect()
+    earliest
 }
 
 fn string_list(value: Option<&Value>) -> Vec<String> {
@@ -1639,17 +1580,23 @@ fn extract_image_token(image: &XhsImageData, urls: &[String]) -> Option<String> 
 
 fn sanitize_xhs_media_token(raw: &str) -> Option<String> {
     let token = raw.trim().trim_start_matches('/');
-    if token.is_empty()
-        || token.contains("://")
-        || token.contains("..")
-        || token.contains('?')
-        || token.contains('#')
-        || token.contains('!')
-        || token.chars().any(char::is_whitespace)
-    {
+    if token.is_empty() || token.len() > 512 {
         return None;
     }
-    Some(token.to_owned())
+    let mut normalized = Vec::new();
+    for segment in token.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || !segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return None;
+        }
+        normalized.push(segment);
+    }
+    (!normalized.is_empty()).then(|| normalized.join("/"))
 }
 
 fn build_origin_video_url(raw_key: &str) -> Option<String> {
@@ -1657,15 +1604,13 @@ fn build_origin_video_url(raw_key: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Ok(url) = Url::parse(trimmed)
-        && matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some()
-    {
-        return Some(url.to_string());
+    if let Some(url) = sanitize_media_url(trimmed) {
+        return Some(url);
     }
     let token = sanitize_xhs_media_token(trimmed)?;
     let base = Url::parse(DEFAULT_ORIGIN_VIDEO_BASE).ok()?;
-    base.join(&token).ok().map(Into::into)
+    let joined = base.join(&token).ok()?;
+    (joined.origin() == base.origin()).then(|| joined.into())
 }
 
 fn image_extension_from_content_type(content_type: &str) -> Option<&'static str> {
@@ -1686,13 +1631,6 @@ fn image_extension_from_content_type(content_type: &str) -> Option<&'static str>
         "image/bmp" => Some("bmp"),
         _ => None,
     }
-}
-
-fn domain_matches(host: &str, allowed: &str) -> bool {
-    host == allowed
-        || host
-            .strip_suffix(allowed)
-            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1776,4 +1714,23 @@ struct XhsVideoConsumer {
 struct ParsedInput {
     note_id: String,
     xsec_token: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_origin_escaping_media_tokens() {
+        assert_eq!(
+            sanitize_xhs_media_token("spectrum/abc_123-def.jpg").as_deref(),
+            Some("spectrum/abc_123-def.jpg")
+        );
+        assert!(sanitize_xhs_media_token(r"\evil.example/a").is_none());
+        assert!(sanitize_xhs_media_token("http:evil.example/a").is_none());
+        assert!(sanitize_xhs_media_token("../etc/passwd").is_none());
+        assert!(sanitize_xhs_media_token("abc?x=1").is_none());
+        assert!(build_origin_video_url(r"\evil.example/video.mp4").is_none());
+        assert!(build_origin_video_url("https://user:pass@cdn.example/v.mp4").is_none());
+    }
 }

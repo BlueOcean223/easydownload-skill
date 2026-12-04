@@ -120,6 +120,52 @@ fn plan_rejects_invalid_image_selection_before_resolving_input() {
 }
 
 #[test]
+fn config_fails_closed_when_all_config_dir_env_vars_are_unset() {
+    let cwd = tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_easydl"))
+        .current_dir(cwd.path())
+        .args(["execute", "--config", "get", "--json"])
+        .env_remove("EASYDL_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("HOME")
+        .env_remove("APPDATA")
+        .env_remove("LOCALAPPDATA")
+        .env_remove("USERPROFILE")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "config.invalid");
+    assert!(!cwd.path().join("config.json").exists());
+    assert!(!cwd.path().join("auth.json").exists());
+}
+
+#[test]
+fn execute_rejects_sub_4kib_chunk_size_before_downloading() {
+    let workspace = tempdir().unwrap();
+    let plan_path = workspace.path().join("plan.json");
+    fs::write(
+        &plan_path,
+        serde_json::to_vec(&fixture_plan("http://127.0.0.1:9")).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_easydl"))
+        .args([
+            "execute",
+            plan_path.to_str().unwrap(),
+            "--chunk-size",
+            "1",
+            "--json",
+        ])
+        .env("EASYDL_CONFIG_DIR", workspace.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "config.invalid");
+}
+
+#[test]
 fn runtime_config_get_and_set_use_atomic_private_storage() {
     let workspace = tempdir().unwrap();
     let set = Command::new(env!("CARGO_BIN_EXE_easydl"))

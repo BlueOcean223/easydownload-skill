@@ -17,12 +17,18 @@ use crate::{
         QualityChoice, SCHEMA_VERSION,
     },
     errors::{AppError, Result},
-    platforms::{AlbumOutput, PlanSelection, ResolveOptions},
+    platforms::{
+        AlbumOutput, PlanSelection, ResolveOptions, domain_matches, extension_from_media_url,
+        extract_url_expiry, read_limited_text, safe_file_stem, sanitize_media_urls,
+        validate_redirect_url,
+    },
 };
 
 const DEFAULT_API_URL: &str = "https://m.gifshow.com/rest/wd/ugH5App/photo/simple/info";
 const MOBILE_USER_AGENT: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1";
 const REFERER: &str = "https://v.chenzhongtech.com/";
+const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_STEM_BYTES: usize = 160;
 
 pub fn matches(input: &str) -> bool {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
@@ -39,7 +45,8 @@ pub fn looks_like_bare_photo_id(value: &str) -> bool {
     PATTERN
         .get_or_init(|| Regex::new(r"^[A-Za-z0-9_]{8,32}$").expect("valid photo id regex"))
         .is_match(value)
-        && !value.contains('.')
+        && value.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && value.bytes().any(|byte| byte.is_ascii_digit())
 }
 
 #[derive(Clone)]
@@ -47,14 +54,34 @@ pub struct KuaishouResolver {
     client: reqwest::Client,
     api_url: Url,
     credentials: CredentialStore,
+    extra_kuaishou_hosts: Vec<String>,
 }
 
 impl KuaishouResolver {
     pub fn new(options: ResolveOptions) -> Result<Self> {
-        Self::with_api_url(options, DEFAULT_API_URL)
+        Self::build(options, DEFAULT_API_URL, Vec::new())
     }
 
     pub fn with_api_url(options: ResolveOptions, api_url: &str) -> Result<Self> {
+        let parsed = Url::parse(api_url).map_err(|error| {
+            AppError::new(
+                "platform.configuration",
+                format!("invalid kuaishou API URL: {error}"),
+                false,
+            )
+        })?;
+        let extra = parsed
+            .host_str()
+            .map(|host| vec![host.to_ascii_lowercase()])
+            .unwrap_or_default();
+        Self::build(options, api_url, extra)
+    }
+
+    fn build(
+        options: ResolveOptions,
+        api_url: &str,
+        extra_kuaishou_hosts: Vec<String>,
+    ) -> Result<Self> {
         let mut builder = reqwest::Client::builder()
             .timeout(options.timeout)
             .redirect(Policy::none());
@@ -64,9 +91,7 @@ impl KuaishouResolver {
             .map(str::trim)
             .filter(|v| !v.is_empty())
         {
-            let configured = reqwest::Proxy::all(proxy)
-                .map_err(|_| AppError::new("proxy.invalid", "invalid proxy URL", false))?;
-            builder = builder.proxy(configured);
+            builder = builder.proxy(crate::build_proxy(proxy)?);
         }
         let client = builder
             .build()
@@ -78,11 +103,23 @@ impl KuaishouResolver {
                 false,
             )
         })?;
+        if !matches!(api_url.scheme(), "http" | "https")
+            || api_url.host_str().is_none()
+            || !api_url.username().is_empty()
+            || api_url.password().is_some()
+        {
+            return Err(AppError::new(
+                "platform.configuration",
+                "kuaishou API URL must be an HTTP(S) URL with a host",
+                false,
+            ));
+        }
         let credentials = CredentialStore::new(options.config_dir, options.cookies_path);
         Ok(Self {
             client,
             api_url,
             credentials,
+            extra_kuaishou_hosts,
         })
     }
 
@@ -93,31 +130,57 @@ impl KuaishouResolver {
     }
 
     async fn resolve_photo_id(&self, input: &str) -> Result<String> {
-        if let Some(photo_id) = extract_photo_id(input) {
-            return Ok(photo_id);
-        }
         let trimmed = input.trim();
+        if let Some(url) = self.extract_kuaishou_url(trimmed) {
+            if let Some(photo_id) = extract_photo_id(url.as_str()) {
+                return Ok(photo_id);
+            }
+            return self.follow_short_link(url).await;
+        }
         if looks_like_bare_photo_id(trimmed) {
             return Ok(trimmed.to_owned());
         }
-        let mut current = extract_first_url(input).ok_or_else(|| {
-            AppError::new(
-                "input.url_not_found",
-                "no kuaishou URL found in input",
+        if extract_any_url(trimmed).is_some() {
+            return Err(AppError::new(
+                "input.invalid_host",
+                "invalid kuaishou URL host",
                 false,
-            )
-        })?;
+            ));
+        }
+        if let Some(photo_id) = extract_photo_id(trimmed) {
+            return Ok(photo_id);
+        }
+        Err(AppError::new(
+            "input.url_not_found",
+            "no kuaishou URL found in input",
+            false,
+        ))
+    }
 
+    async fn follow_short_link(&self, mut current: Url) -> Result<String> {
         for _ in 0..6 {
+            let host = current
+                .host_str()
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| AppError::new("input.invalid_url", "invalid URL host", false))?;
+            if !self.is_kuaishou_host(&host) {
+                return Err(AppError::new(
+                    "input.invalid_host",
+                    "invalid kuaishou URL host",
+                    false,
+                )
+                .with_context("host", host));
+            }
             let mut request = self
                 .client
                 .get(current.clone())
                 .header("User-Agent", MOBILE_USER_AGENT)
                 .header("Referer", REFERER);
-            if let Some(cookie) = self
-                .credentials
-                .explicit_cookie_header_for(&current)
-                .await?
+            if self.can_attach_explicit_cookie(&current)
+                && let Some(cookie) = self
+                    .credentials
+                    .explicit_cookie_header_for(&current)
+                    .await?
             {
                 request = request.header("Cookie", cookie);
             }
@@ -138,13 +201,20 @@ impl KuaishouResolver {
                         false,
                     )
                 })?;
-                current = response.url().join(location).map_err(|error| {
-                    AppError::new(
-                        "platform.invalid_response",
-                        format!("invalid kuaishou redirect: {error}"),
+                let next = validate_redirect_url(response.url(), location, "kuaishou")?;
+                let next_host = next
+                    .host_str()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if !self.is_kuaishou_host(&next_host) {
+                    return Err(AppError::new(
+                        "input.invalid_host",
+                        "kuaishou redirect target host is not allowed",
                         false,
                     )
-                })?;
+                    .with_context("host", next_host));
+                }
+                current = next;
                 if let Some(photo_id) = extract_photo_id(current.as_str()) {
                     return Ok(photo_id);
                 }
@@ -172,10 +242,11 @@ impl KuaishouResolver {
             .header("User-Agent", MOBILE_USER_AGENT)
             .header("Referer", REFERER)
             .header("Content-Type", "application/json");
-        if let Some(cookie) = self
-            .credentials
-            .explicit_cookie_header_for(&self.api_url)
-            .await?
+        if self.can_attach_explicit_cookie(&self.api_url)
+            && let Some(cookie) = self
+                .credentials
+                .explicit_cookie_header_for(&self.api_url)
+                .await?
         {
             request = request.header("Cookie", cookie);
         }
@@ -191,7 +262,8 @@ impl KuaishouResolver {
         if !response.status().is_success() {
             return Err(AppError::http_status(response.status()));
         }
-        let data: KuaishouApiResponse = response.json().await.map_err(|error| {
+        let body = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
+        let data: KuaishouApiResponse = serde_json::from_str(&body).map_err(|error| {
             AppError::new(
                 "platform.invalid_response",
                 format!("invalid kuaishou API JSON: {error}"),
@@ -218,6 +290,51 @@ impl KuaishouResolver {
         }
         Ok(data)
     }
+
+    fn extract_kuaishou_url(&self, input: &str) -> Option<Url> {
+        if let Ok(url) = Url::parse(trim_url(input))
+            && matches!(url.scheme(), "http" | "https")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url
+                .host_str()
+                .is_some_and(|host| self.is_kuaishou_host(&host.to_ascii_lowercase()))
+        {
+            return Some(url);
+        }
+        url_regex().find_iter(input).find_map(|candidate| {
+            let url = Url::parse(trim_url(candidate.as_str())).ok()?;
+            (matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url
+                    .host_str()
+                    .is_some_and(|host| self.is_kuaishou_host(&host.to_ascii_lowercase())))
+            .then_some(url)
+        })
+    }
+
+    fn is_kuaishou_host(&self, host: &str) -> bool {
+        domain_matches(host, "kuaishou.com")
+            || domain_matches(host, "kuaishou.cn")
+            || domain_matches(host, "kwai.com")
+            || domain_matches(host, "chenzhongtech.com")
+            || domain_matches(host, "chenzhongtech.cn")
+            || domain_matches(host, "gifshow.com")
+            || self
+                .extra_kuaishou_hosts
+                .iter()
+                .any(|allowed| host == allowed)
+    }
+
+    fn can_attach_explicit_cookie(&self, url: &Url) -> bool {
+        url.scheme() == "https"
+            || url.host_str().is_some_and(|host| {
+                self.extra_kuaishou_hosts
+                    .iter()
+                    .any(|allowed| host.eq_ignore_ascii_case(allowed))
+            })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -239,14 +356,14 @@ enum KuaishouMediaKind {
     },
     Atlas {
         images: Vec<KuaishouImage>,
-        music_url: Option<String>,
+        music_urls: Vec<String>,
     },
 }
 
 #[derive(Debug, Clone)]
 struct KuaishouImage {
     index: usize,
-    url: String,
+    urls: Vec<String>,
     width: Option<u32>,
     height: Option<u32>,
 }
@@ -270,7 +387,8 @@ impl KuaishouMedia {
             .clone()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| id.clone());
-        let cover = first_url(photo.cover_urls.as_deref());
+        let cover_urls = sanitized_kuaishou_urls(photo.cover_urls.as_deref());
+        let cover = cover_urls.first().cloned();
         let photo_type = photo.photo_type.as_deref().unwrap_or("unknown").to_owned();
         let kind = match photo_type.as_str() {
             "VIDEO" | "PAY_COURSE_VIDEO" | "SPHERICAL_VIDEO" => {
@@ -289,17 +407,17 @@ impl KuaishouMedia {
                 KuaishouMediaKind::Video { streams }
             }
             "SINGLE_PICTURE" => {
-                let url = cover.clone().ok_or_else(|| {
-                    AppError::new(
+                if cover_urls.is_empty() {
+                    return Err(AppError::new(
                         "platform.no_images",
                         "kuaishou single picture has no cover URL",
                         false,
-                    )
-                })?;
+                    ));
+                }
                 KuaishouMediaKind::SinglePicture {
                     image: KuaishouImage {
                         index: 0,
-                        url,
+                        urls: cover_urls,
                         width: None,
                         height: None,
                     },
@@ -307,7 +425,7 @@ impl KuaishouMedia {
             }
             "HORIZONTAL_ATLAS" | "VERTICAL_ATLAS" => KuaishouMediaKind::Atlas {
                 images: build_atlas_images(atlas.as_ref())?,
-                music_url: build_music_url(atlas.as_ref())?,
+                music_urls: build_music_urls(atlas.as_ref())?,
             },
             _ => {
                 return Err(AppError::new(
@@ -379,6 +497,7 @@ impl KuaishouMedia {
     }
 
     pub fn create_plan(&self, selection: &PlanSelection) -> Result<DownloadPlan> {
+        let now = OffsetDateTime::now_utc();
         let tasks = match &self.kind {
             KuaishouMediaKind::Video { streams } => {
                 vec![self.create_video_task(streams, selection)?]
@@ -390,20 +509,21 @@ impl KuaishouMedia {
                 let relative_path = selection.output.clone().unwrap_or_else(|| {
                     format!(
                         "{}.{}",
-                        safe_file_stem(&self.title, &self.id),
-                        extension_from_url(&image.url, "jpg")
+                        safe_file_stem(&self.title, &self.id, MAX_STEM_BYTES),
+                        extension_from_media_url(&image.urls[0], "jpg")
                     )
                 });
-                vec![file_task(self.id.clone(), &image.url, relative_path)]
+                vec![file_task(self.id.clone(), &image.urls, relative_path)]
             }
-            KuaishouMediaKind::Atlas { images, music_url } => {
-                self.create_atlas_tasks(images, music_url.as_deref(), selection)?
+            KuaishouMediaKind::Atlas { images, music_urls } => {
+                self.create_atlas_tasks(images, music_urls, selection)?
             }
         };
+        let expires_at = earliest_task_expiry(&tasks, now);
         let plan = DownloadPlan {
             schema_version: SCHEMA_VERSION,
-            created_at: OffsetDateTime::now_utc(),
-            expires_at: None,
+            created_at: now,
+            expires_at,
             source: PlanSource {
                 platform: "kuaishou".to_owned(),
                 media_id: self.id.clone(),
@@ -423,8 +543,8 @@ impl KuaishouMedia {
         let relative_path = selection.output.clone().unwrap_or_else(|| {
             format!(
                 "{}.{}",
-                safe_file_stem(&self.title, &self.id),
-                extension_from_url(&stream.url, "mp4")
+                safe_file_stem(&self.title, &self.id, MAX_STEM_BYTES),
+                extension_from_media_url(&stream.url, "mp4")
             )
         });
         Ok(DownloadTask::File {
@@ -437,7 +557,7 @@ impl KuaishouMedia {
     fn create_atlas_tasks(
         &self,
         images: &[KuaishouImage],
-        music_url: Option<&str>,
+        music_urls: &[String],
         selection: &PlanSelection,
     ) -> Result<Vec<DownloadTask>> {
         let selected = select_images(images, selection.images.as_deref())?;
@@ -448,20 +568,22 @@ impl KuaishouMedia {
                     .map(|image| ArchiveEntry {
                         id: format!("image-{}", image.index + 1),
                         path: image_filename(image),
-                        sources: download_sources(&image.url, &[]),
+                        sources: download_sources_slice(&image.urls),
                     })
                     .collect::<Vec<_>>();
-                if let Some(url) = music_url {
+                if let Some(first_music) = music_urls.first() {
                     entries.push(ArchiveEntry {
                         id: "music".to_owned(),
-                        path: format!("music.{}", extension_from_url(url, "m4a")),
-                        sources: download_sources(url, &[]),
+                        path: format!("music.{}", extension_from_media_url(first_music, "m4a")),
+                        sources: download_sources_slice(music_urls),
                     });
                 }
-                let relative_path = selection
-                    .output
-                    .clone()
-                    .unwrap_or_else(|| format!("{}.zip", safe_file_stem(&self.title, &self.id)));
+                let relative_path = selection.output.clone().unwrap_or_else(|| {
+                    format!(
+                        "{}.zip",
+                        safe_file_stem(&self.title, &self.id, MAX_STEM_BYTES)
+                    )
+                });
                 Ok(vec![DownloadTask::Archive {
                     id: self.id.clone(),
                     entries,
@@ -472,22 +594,25 @@ impl KuaishouMedia {
                 let directory = selection
                     .output
                     .clone()
-                    .unwrap_or_else(|| safe_file_stem(&self.title, &self.id));
+                    .unwrap_or_else(|| safe_file_stem(&self.title, &self.id, MAX_STEM_BYTES));
                 let mut tasks = selected
                     .iter()
                     .map(|image| {
                         file_task(
                             format!("{}:image-{}", self.id, image.index + 1),
-                            &image.url,
+                            &image.urls,
                             format!("{directory}/{}", image_filename(image)),
                         )
                     })
                     .collect::<Vec<_>>();
-                if let Some(url) = music_url {
+                if let Some(first_music) = music_urls.first() {
                     tasks.push(file_task(
                         format!("{}:music", self.id),
-                        url,
-                        format!("{directory}/music.{}", extension_from_url(url, "m4a")),
+                        music_urls,
+                        format!(
+                            "{directory}/music.{}",
+                            extension_from_media_url(first_music, "m4a")
+                        ),
                     ));
                 }
                 Ok(tasks)
@@ -587,16 +712,27 @@ fn image_filename(image: &KuaishouImage) -> String {
     format!(
         "{:02}.{}",
         image.index + 1,
-        extension_from_url(&image.url, "jpg")
+        extension_from_media_url(&image.urls[0], "jpg")
     )
 }
 
-fn file_task(id: String, url: &str, relative_path: String) -> DownloadTask {
+fn file_task(id: String, urls: &[String], relative_path: String) -> DownloadTask {
     DownloadTask::File {
         id,
-        sources: download_sources(url, &[]),
+        sources: download_sources_slice(urls),
         output: OutputSpec { relative_path },
     }
+}
+
+fn download_sources_slice(urls: &[String]) -> Vec<DownloadSource> {
+    let headers = download_headers();
+    urls.iter()
+        .map(|url| DownloadSource {
+            url: url.clone(),
+            headers: headers.clone(),
+            auth_ref: None,
+        })
+        .collect()
 }
 
 fn download_sources(primary: &str, backups: &[String]) -> Vec<DownloadSource> {
@@ -621,7 +757,15 @@ fn build_video_streams(photo: &KuaishouPhoto) -> Result<Vec<KuaishouStream>> {
         .flatten()
     {
         for representation in set.representation.iter().flatten() {
-            let Some(url) = representation.url.as_ref() else {
+            let mut raw_urls = Vec::new();
+            if let Some(url) = representation.url.as_ref() {
+                raw_urls.push(url.clone());
+            }
+            if let Some(backups) = representation.backup_url.as_ref() {
+                raw_urls.extend(backups.iter().cloned());
+            }
+            let urls = sanitize_media_urls(raw_urls);
+            let Some((url, backup_urls)) = urls.split_first() else {
                 continue;
             };
             let quality = representation
@@ -659,33 +803,31 @@ fn build_video_streams(photo: &KuaishouPhoto) -> Result<Vec<KuaishouStream>> {
                 height: representation.height,
                 size: representation.file_size,
                 url: url.clone(),
-                backup_urls: representation.backup_url.clone().unwrap_or_default(),
+                backup_urls: backup_urls.to_vec(),
             });
         }
     }
 
     if streams.is_empty() {
-        for (index, item) in photo.main_mv_urls.iter().flatten().enumerate() {
-            let Some(url) = item.url.as_ref() else {
-                continue;
-            };
-            let id = if index == 0 {
-                "main".to_owned()
-            } else {
-                format!("main_{}", index + 1)
-            };
+        let first_cdn = photo
+            .main_mv_urls
+            .iter()
+            .flatten()
+            .find_map(|item| item.cdn.as_deref().map(str::trim).filter(|c| !c.is_empty()));
+        let urls = sanitized_kuaishou_urls(photo.main_mv_urls.as_deref());
+        if let Some((primary, backups)) = urls.split_first() {
             streams.push(KuaishouStream {
-                id: id.clone(),
+                id: "main".to_owned(),
                 quality: "main".to_owned(),
-                label: item.cdn.as_deref().map_or_else(
+                label: first_cdn.map_or_else(
                     || "mainMvUrls".to_owned(),
                     |cdn| format!("mainMvUrls {cdn}"),
                 ),
                 width: None,
                 height: None,
                 size: None,
-                url: url.clone(),
-                backup_urls: Vec::new(),
+                url: primary.clone(),
+                backup_urls: backups.to_vec(),
             });
         }
     }
@@ -720,28 +862,52 @@ fn build_atlas_images(atlas: Option<&KuaishouAtlas>) -> Result<Vec<KuaishouImage
         .with_context("images", paths.len())
         .with_context("maximum", MAX_ATLAS_IMAGES));
     }
-    let cdn = atlas
+    let cdns = atlas
         .cdn_list
         .iter()
         .flatten()
-        .find_map(|item| item.cdn.as_deref())
-        .filter(|cdn| !cdn.trim().is_empty())
-        .ok_or_else(|| {
-            AppError::new(
-                "platform.no_images",
-                "kuaishou atlas has no image CDN",
-                false,
-            )
-        })?;
+        .filter_map(|item| item.cdn.as_deref())
+        .map(str::trim)
+        .filter(|cdn| !cdn.is_empty())
+        .collect::<Vec<_>>();
+    if cdns.is_empty() {
+        return Err(AppError::new(
+            "platform.no_images",
+            "kuaishou atlas has no image CDN",
+            false,
+        ));
+    }
 
     paths
         .iter()
         .enumerate()
         .map(|(index, path)| {
             let size = atlas.size.as_deref().and_then(|sizes| sizes.get(index));
+            let mut candidate_urls = Vec::with_capacity(cdns.len());
+            let mut first_err = None;
+            for cdn in &cdns {
+                match absolute_cdn_url(cdn, path) {
+                    Ok(url) => candidate_urls.push(url),
+                    Err(error) => {
+                        if first_err.is_none() {
+                            first_err = Some(error);
+                        }
+                    }
+                }
+            }
+            let urls = sanitize_media_urls(candidate_urls);
+            if urls.is_empty() {
+                return Err(first_err.unwrap_or_else(|| {
+                    AppError::new(
+                        "platform.invalid_response",
+                        "kuaishou atlas contains an invalid media path",
+                        false,
+                    )
+                }));
+            }
             Ok(KuaishouImage {
                 index,
-                url: absolute_cdn_url(cdn, path)?,
+                urls,
                 width: size.and_then(|size| size.w),
                 height: size.and_then(|size| size.h),
             })
@@ -749,58 +915,157 @@ fn build_atlas_images(atlas: Option<&KuaishouAtlas>) -> Result<Vec<KuaishouImage
         .collect()
 }
 
-fn build_music_url(atlas: Option<&KuaishouAtlas>) -> Result<Option<String>> {
+fn build_music_urls(atlas: Option<&KuaishouAtlas>) -> Result<Vec<String>> {
     let Some(atlas) = atlas else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let Some(path) = atlas
         .music
         .as_deref()
         .filter(|path| !path.trim().is_empty())
     else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let Some(cdn) = atlas
+    let cdns = atlas
         .music_cdn_list
         .iter()
         .flatten()
-        .find_map(|item| item.cdn.as_deref())
-        .filter(|cdn| !cdn.trim().is_empty())
-    else {
-        return Ok(None);
-    };
-    Ok(Some(absolute_cdn_url(cdn, path)?))
+        .filter_map(|item| item.cdn.as_deref())
+        .map(str::trim)
+        .filter(|cdn| !cdn.is_empty())
+        .collect::<Vec<_>>();
+    if cdns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut candidate_urls = Vec::with_capacity(cdns.len());
+    let mut first_err = None;
+    for cdn in &cdns {
+        match absolute_cdn_url(cdn, path) {
+            Ok(url) => candidate_urls.push(url),
+            Err(error) => {
+                if first_err.is_none() {
+                    first_err = Some(error);
+                }
+            }
+        }
+    }
+    let urls = sanitize_media_urls(candidate_urls);
+    if urls.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err);
+    }
+    Ok(urls)
 }
 
 fn absolute_cdn_url(cdn: &str, path: &str) -> Result<String> {
-    if let Ok(url) = Url::parse(path)
+    let trimmed_path = path.trim();
+    if trimmed_path.is_empty() || trimmed_path.chars().any(char::is_control) {
+        return Err(AppError::new(
+            "platform.invalid_response",
+            "kuaishou atlas contains an invalid media path",
+            false,
+        ));
+    }
+    if let Ok(url) = Url::parse(trimmed_path)
         && matches!(url.scheme(), "http" | "https")
     {
+        if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+            return Err(AppError::new(
+                "platform.invalid_response",
+                "kuaishou atlas contains an invalid media URL",
+                false,
+            ));
+        }
         return Ok(url.into());
     }
-    let base = if cdn.starts_with("http://") || cdn.starts_with("https://") {
-        cdn.to_owned()
+    if trimmed_path.starts_with("//")
+        || trimmed_path.contains('\\')
+        || trimmed_path.contains("://")
+        || trimmed_path.contains('@')
+    {
+        return Err(AppError::new(
+            "platform.invalid_response",
+            "kuaishou atlas contains an invalid media path",
+            false,
+        ));
+    }
+    let trimmed_cdn = cdn.trim();
+    let base_raw = if trimmed_cdn.starts_with("http://") || trimmed_cdn.starts_with("https://") {
+        trimmed_cdn.to_owned()
     } else {
-        format!("https://{cdn}")
+        format!("https://{trimmed_cdn}")
     };
-    let base = Url::parse(&base).map_err(|_| {
+    let base = Url::parse(&base_raw).map_err(|_| {
         AppError::new(
             "platform.invalid_response",
             "kuaishou atlas contains an invalid CDN",
             false,
         )
     })?;
-    base.join(path).map(Into::into).map_err(|_| {
+    if !matches!(base.scheme(), "http" | "https")
+        || base.host_str().is_none()
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return Err(AppError::new(
+            "platform.invalid_response",
+            "kuaishou atlas contains an invalid CDN",
+            false,
+        ));
+    }
+    let joined = base.join(trimmed_path).map_err(|_| {
         AppError::new(
             "platform.invalid_response",
             "kuaishou atlas contains an invalid media path",
             false,
         )
-    })
+    })?;
+    if joined.origin() != base.origin() {
+        return Err(AppError::new(
+            "platform.invalid_response",
+            "kuaishou atlas media path escaped CDN origin",
+            false,
+        ));
+    }
+    Ok(joined.into())
 }
 
-fn first_url(values: Option<&[KuaishouUrl]>) -> Option<String> {
-    values?.iter().find_map(|item| item.url.clone())
+fn sanitized_kuaishou_urls(values: Option<&[KuaishouUrl]>) -> Vec<String> {
+    sanitize_media_urls(
+        values
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.url.clone()),
+    )
+}
+
+fn earliest_task_expiry(tasks: &[DownloadTask], now: OffsetDateTime) -> Option<OffsetDateTime> {
+    let mut earliest: Option<OffsetDateTime> = None;
+    for task in tasks {
+        let urls: Vec<&str> = match task {
+            DownloadTask::File { sources, .. } => sources.iter().map(|s| s.url.as_str()).collect(),
+            DownloadTask::Archive { entries, .. } => entries
+                .iter()
+                .flat_map(|entry| entry.sources.iter().map(|s| s.url.as_str()))
+                .collect(),
+            DownloadTask::Mux { tracks, .. } => tracks
+                .iter()
+                .flat_map(|track| track.sources.iter().map(|s| s.url.as_str()))
+                .collect(),
+        };
+        for url in urls {
+            if let Some(exp) = extract_url_expiry(url)
+                && exp > now
+            {
+                earliest = Some(match earliest {
+                    Some(current) => current.min(exp),
+                    None => exp,
+                });
+            }
+        }
+    }
+    earliest
 }
 
 fn no_stream_error() -> AppError {
@@ -841,18 +1106,53 @@ fn extract_photo_id(input: &str) -> Option<String> {
         .map(|value| value.as_str().to_owned())
 }
 
-fn extract_first_url(input: &str) -> Option<Url> {
+fn url_regex() -> &'static Regex {
     static URL_PATTERN: OnceLock<Regex> = OnceLock::new();
-    let raw = URL_PATTERN
-        .get_or_init(|| {
-            Regex::new(r#"https?://[^\s<>'"`，。；、）)】]+"#).expect("valid URL regex")
-        })
-        .find(input)?
-        .as_str()
-        .trim_end_matches([
-            '.', ',', '!', '?', ';', ':', '，', '。', '！', '？', '；', '：',
-        ]);
-    Url::parse(raw).ok()
+    URL_PATTERN.get_or_init(|| {
+        Regex::new(r#"https?://[^\s<>'"`，。；、）)】]+"#).expect("valid URL regex")
+    })
+}
+
+fn extract_any_url(input: &str) -> Option<Url> {
+    if let Ok(url) = Url::parse(trim_url(input))
+        && matches!(url.scheme(), "http" | "https")
+    {
+        return Some(url);
+    }
+    url_regex()
+        .find(input)
+        .and_then(|value| Url::parse(trim_url(value.as_str())).ok())
+}
+
+fn trim_url(value: &str) -> &str {
+    value.trim().trim_matches(|ch| {
+        matches!(
+            ch,
+            '"' | '\''
+                | '<'
+                | '>'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '('
+                | ')'
+                | ','
+                | '.'
+                | '!'
+                | '?'
+                | ';'
+                | ':'
+                | '，'
+                | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '）'
+                | '】'
+        )
+    })
 }
 
 fn download_headers() -> BTreeMap<String, String> {
@@ -860,67 +1160,6 @@ fn download_headers() -> BTreeMap<String, String> {
         ("Referer".to_owned(), REFERER.to_owned()),
         ("User-Agent".to_owned(), MOBILE_USER_AGENT.to_owned()),
     ])
-}
-
-fn extension_from_url(value: &str, fallback: &str) -> String {
-    Url::parse(value)
-        .ok()
-        .and_then(|url| {
-            std::path::Path::new(url.path())
-                .extension()
-                .and_then(|value| value.to_str())
-                .filter(|value| !value.is_empty() && value.len() <= 8)
-                .map(str::to_ascii_lowercase)
-        })
-        .unwrap_or_else(|| fallback.to_owned())
-}
-
-fn safe_file_stem(value: &str, fallback: &str) -> String {
-    let mut output = String::new();
-    let mut previous_space = false;
-    for ch in value.chars() {
-        let replacement = if ch.is_control()
-            || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        {
-            '_'
-        } else if ch.is_whitespace() {
-            ' '
-        } else {
-            ch
-        };
-        if replacement == ' ' {
-            if previous_space {
-                continue;
-            }
-            previous_space = true;
-        } else {
-            previous_space = false;
-        }
-        output.push(replacement);
-        if output.chars().count() >= 80 {
-            break;
-        }
-    }
-    let output = output.trim().trim_end_matches([' ', '.']).to_owned();
-    let output = if output.is_empty() {
-        fallback.to_owned()
-    } else {
-        output
-    };
-    if is_windows_reserved_stem(&output) {
-        format!("{output}_")
-    } else {
-        output
-    }
-}
-
-fn is_windows_reserved_stem(value: &str) -> bool {
-    let upper = value.to_ascii_uppercase();
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (upper.len() == 4
-            && (upper.starts_with("COM") || upper.starts_with("LPT"))
-            && upper.as_bytes()[3].is_ascii_digit()
-            && upper.as_bytes()[3] != b'0')
 }
 
 #[derive(Debug, Clone, Deserialize)]
