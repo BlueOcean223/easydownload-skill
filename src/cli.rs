@@ -13,10 +13,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::{
     bilibili_auth::BilibiliAuthClient,
     domain::{DownloadEvent, DownloadPlan, DownloadSummary},
+    douyin_cli::{CommentScanMode, CommentScanOptions, DouyinCli},
     downloader::{CollisionPolicy, EventSink, ExecuteOptions, NoopEventSink, execute_plan},
     errors::{AppError, ErrorDocument, Result},
     platforms::{
         AlbumOutput, PlanSelection, ResolveOptions, ResolvedMedia,
+        douyin::{self, DouyinResolver},
         kuaishou::{self, KuaishouResolver},
     },
 };
@@ -38,6 +40,13 @@ pub struct Cli {
         help = "Path to a raw Cookie header file or Netscape cookies.txt"
     )]
     pub cookies: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        help = "Path to the douyin-open-cli executable for Douyin comment images"
+    )]
+    pub douyin_cli: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Command,
@@ -55,10 +64,83 @@ pub enum Command {
     Download(DownloadArgs),
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum CommentModeArg {
+    Top,
+    Smart,
+    All,
+}
+
+impl From<CommentModeArg> for CommentScanMode {
+    fn from(value: CommentModeArg) -> Self {
+        match value {
+            CommentModeArg::Top => Self::Top,
+            CommentModeArg::Smart => Self::Smart,
+            CommentModeArg::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct CommentArgs {
+    #[arg(
+        long,
+        help = "Extract watermark-free images from Douyin comments via douyin-open-cli"
+    )]
+    pub comments: bool,
+    #[arg(
+        long,
+        value_enum,
+        requires = "comments",
+        help = "Douyin comment scan mode: top, smart (default), or all"
+    )]
+    pub comment_mode: Option<CommentModeArg>,
+    #[arg(
+        long,
+        requires = "comments",
+        help = "Only keep Douyin comment images posted by the video author"
+    )]
+    pub author_only: bool,
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_positive_u32,
+        requires = "comments",
+        help = "Maximum top-level Douyin comment pages to scan (50 comments per page)"
+    )]
+    pub max_comment_pages: Option<u32>,
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_positive_u32,
+        requires = "comments",
+        help = "Maximum Douyin reply threads to scan for comment images"
+    )]
+    pub max_reply_threads: Option<u32>,
+}
+
+impl CommentArgs {
+    fn to_scan_options(&self) -> CommentScanOptions {
+        let defaults = CommentScanOptions::default();
+        CommentScanOptions {
+            mode: self.comment_mode.map(Into::into).unwrap_or(defaults.mode),
+            author_only: self.author_only,
+            max_pages: self
+                .max_comment_pages
+                .map(|v| v as usize)
+                .unwrap_or(defaults.max_pages),
+            max_reply_threads: self.max_reply_threads.map(|v| v as usize),
+            reply_concurrency: defaults.reply_concurrency,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct InspectArgs {
     #[arg(value_name = "INPUT")]
     pub input: String,
+    #[command(flatten)]
+    pub comment: CommentArgs,
     #[arg(long, help = "Print Inspect v2 JSON")]
     pub json: bool,
 }
@@ -79,6 +161,8 @@ pub struct PlanArgs {
     pub album_output: AlbumOutputArg,
     #[arg(long, value_name = "RELATIVE_PATH")]
     pub output: Option<String>,
+    #[command(flatten)]
+    pub comment: CommentArgs,
 }
 
 #[derive(Debug, Args)]
@@ -86,8 +170,8 @@ pub struct ExecuteArgs {
     #[arg(
         value_name = "PLAN",
         help = "Plan JSON path, or - for stdin",
-        required_unless_present_any = ["bilibili_auth", "runtime_config"],
-        conflicts_with_all = ["bilibili_auth", "runtime_config"]
+        required_unless_present_any = ["bilibili_auth", "douyin_auth", "runtime_config"],
+        conflicts_with_all = ["bilibili_auth", "douyin_auth", "runtime_config"]
     )]
     pub plan: Option<String>,
     #[arg(
@@ -95,9 +179,17 @@ pub struct ExecuteArgs {
         value_name = "ACTION",
         value_enum,
         help = "Bilibili credential action: create, poll, wait, status, or logout",
-        conflicts_with = "runtime_config"
+        conflicts_with_all = ["douyin_auth", "runtime_config"]
     )]
     pub bilibili_auth: Option<BilibiliAuthActionArg>,
+    #[arg(
+        long,
+        value_name = "ACTION",
+        value_enum,
+        help = "Douyin CLI credential action: create, poll, wait, status, or logout",
+        conflicts_with_all = ["bilibili_auth", "runtime_config"]
+    )]
+    pub douyin_auth: Option<BilibiliAuthActionArg>,
     #[arg(
         long,
         value_name = "ID",
@@ -108,15 +200,13 @@ pub struct ExecuteArgs {
     #[arg(
         long,
         value_name = "MILLISECONDS",
-        requires = "bilibili_auth",
-        help = "Polling interval for Bilibili wait (default: 2000)"
+        help = "Polling interval for auth wait (default: 2000)"
     )]
     pub auth_interval_ms: Option<u64>,
     #[arg(
         long,
         value_name = "SECONDS",
-        requires = "bilibili_auth",
-        help = "Timeout for Bilibili wait (default: 180)"
+        help = "Timeout for auth wait (default: 180)"
     )]
     pub auth_timeout_seconds: Option<u64>,
     #[arg(
@@ -124,7 +214,7 @@ pub struct ExecuteArgs {
         value_name = "ACTION",
         value_enum,
         help = "Runtime config action: get or set",
-        conflicts_with = "bilibili_auth"
+        conflicts_with_all = ["bilibili_auth", "douyin_auth"]
     )]
     pub runtime_config: Option<RuntimeConfigActionArg>,
     #[arg(
@@ -165,6 +255,7 @@ pub enum RuntimeConfigActionArg {
 pub enum RuntimeConfigKeyArg {
     OutputDir,
     Ffmpeg,
+    DouyinCli,
     Concurrency,
     ChunkConcurrency,
 }
@@ -174,6 +265,7 @@ impl From<RuntimeConfigKeyArg> for crate::runtime_config::RuntimeConfigKey {
         match value {
             RuntimeConfigKeyArg::OutputDir => Self::OutputDir,
             RuntimeConfigKeyArg::Ffmpeg => Self::Ffmpeg,
+            RuntimeConfigKeyArg::DouyinCli => Self::DouyinCli,
             RuntimeConfigKeyArg::Concurrency => Self::Concurrency,
             RuntimeConfigKeyArg::ChunkConcurrency => Self::ChunkConcurrency,
         }
@@ -196,6 +288,8 @@ pub struct DownloadArgs {
     pub album_output: AlbumOutputArg,
     #[arg(long, value_name = "RELATIVE_PATH")]
     pub output: Option<String>,
+    #[command(flatten)]
+    pub comment: CommentArgs,
     #[command(flatten)]
     pub execution: ExecutionArgs,
 }
@@ -247,6 +341,18 @@ pub struct ExecutionArgs {
     pub chunk_size: Option<u64>,
     #[arg(
         long,
+        conflicts_with = "no_dedupe",
+        help = "Skip byte-identical downloaded files/entries by SHA-256"
+    )]
+    pub dedupe: bool,
+    #[arg(
+        long,
+        conflicts_with = "dedupe",
+        help = "Disable default SHA-256 deduplication for comment image downloads"
+    )]
+    pub no_dedupe: bool,
+    #[arg(
+        long,
         conflicts_with = "json_progress",
         help = "Print the final result as JSON"
     )]
@@ -269,6 +375,8 @@ impl ExecutionArgs {
             || self.chunk_concurrency.is_some()
             || self.multipart_threshold.is_some()
             || self.chunk_size.is_some()
+            || self.dedupe
+            || self.no_dedupe
     }
 }
 
@@ -295,9 +403,18 @@ pub async fn entry() -> ExitCode {
 pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
     let proxy = runtime_proxy(cli.proxy);
     let cookies_path = cli.cookies;
+    let douyin_cli_arg = cli.douyin_cli;
     match cli.command {
         Command::Inspect(args) => {
-            let media = resolve_input(&args.input, proxy, cookies_path, &context).await?;
+            let media = resolve_input(
+                &args.input,
+                &args.comment,
+                douyin_cli_arg.as_deref(),
+                proxy,
+                cookies_path,
+                &context,
+            )
+            .await?;
             let inspect = media.inspect();
             if args.json {
                 write_pretty_json(io::stdout().lock(), &inspect)?;
@@ -321,6 +438,9 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
                 if !inspect.choices.images.is_empty() {
                     println!("images: {}", inspect.choices.images.len());
                 }
+                if inspect.requirements.login {
+                    println!("login required: true");
+                }
                 for warning in &inspect.warnings {
                     println!("warning: {warning}");
                 }
@@ -329,7 +449,15 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
         }
         Command::Plan(args) => {
             let images = parse_image_selection(args.images.as_deref())?;
-            let media = resolve_input(&args.input, proxy, cookies_path, &context).await?;
+            let media = resolve_input(
+                &args.input,
+                &args.comment,
+                douyin_cli_arg.as_deref(),
+                proxy,
+                cookies_path,
+                &context,
+            )
+            .await?;
             let plan = media
                 .create_plan(&PlanSelection {
                     quality: Some(args.quality),
@@ -346,17 +474,36 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
         Command::Execute(args) => {
             if let Some(action) = args.bilibili_auth {
                 run_bilibili_auth(action, args, proxy, &context).await
+            } else if let Some(action) = args.douyin_auth {
+                run_douyin_auth(action, args, douyin_cli_arg.as_deref(), proxy, &context).await
             } else if let Some(action) = args.runtime_config {
                 run_runtime_config(action, args, &context).await
             } else {
+                if args.auth_interval_ms.is_some() || args.auth_timeout_seconds.is_some() {
+                    return Err(AppError::new(
+                        "cli.invalid_arguments",
+                        "--auth-interval-ms and --auth-timeout-seconds are only valid for auth wait",
+                        false,
+                    ));
+                }
                 let plan = read_plan(args.plan.as_deref().expect("clap requires a plan")).await?;
-                run_execution(plan, args.execution, proxy, cookies_path, &context).await
+                let dedupe = args.execution.dedupe;
+                run_execution(plan, args.execution, dedupe, proxy, cookies_path, &context).await
             }
         }
         Command::Download(args) => {
             let images = parse_image_selection(args.images.as_deref())?;
-            let media =
-                resolve_input(&args.input, proxy.clone(), cookies_path.clone(), &context).await?;
+            let default_dedupe = args.comment.comments && !args.execution.no_dedupe;
+            let dedupe = args.execution.dedupe || default_dedupe;
+            let media = resolve_input(
+                &args.input,
+                &args.comment,
+                douyin_cli_arg.as_deref(),
+                proxy.clone(),
+                cookies_path.clone(),
+                &context,
+            )
+            .await?;
             let plan = media
                 .create_plan(&PlanSelection {
                     quality: Some(args.quality),
@@ -367,13 +514,15 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
                     all_parts: args.all_parts,
                 })
                 .await?;
-            run_execution(plan, args.execution, proxy, cookies_path, &context).await
+            run_execution(plan, args.execution, dedupe, proxy, cookies_path, &context).await
         }
     }
 }
 
 async fn resolve_input(
     input: &str,
+    comment: &CommentArgs,
+    douyin_cli_arg: Option<&std::path::Path>,
     proxy: Option<String>,
     cookies_path: Option<PathBuf>,
     context: &AppContext,
@@ -381,15 +530,31 @@ async fn resolve_input(
     if let Some(path) = cookies_path.as_deref() {
         crate::credentials::validate_cookie_file(path).await?;
     }
+    let config_dir = context
+        .config_dir
+        .clone()
+        .unwrap_or_else(crate::credentials::default_config_dir);
     let options = ResolveOptions {
-        proxy,
+        proxy: proxy.clone(),
         timeout: Duration::from_secs(30),
         cookies_path,
-        config_dir: context
-            .config_dir
-            .clone()
-            .unwrap_or_else(crate::credentials::default_config_dir),
+        config_dir: config_dir.clone(),
     };
+    if comment.comments {
+        if !douyin::matches(input) {
+            return Err(AppError::new(
+                "platform.unsupported",
+                "comment image extraction is only supported for Douyin inputs",
+                false,
+            ));
+        }
+        let configured_cli = resolve_douyin_cli_path(douyin_cli_arg, &config_dir).await?;
+        let scan_options = comment.to_scan_options();
+        let media = DouyinResolver::new(options)?
+            .resolve_comments(input, configured_cli.as_deref(), &scan_options)
+            .await?;
+        return Ok(ResolvedMedia::Douyin(media));
+    }
     if let Some(api_url) = context.kuaishou_api_url.as_deref()
         && !crate::platforms::xiaohongshu::matches(input)
         && !crate::platforms::douyin::matches(input)
@@ -403,6 +568,20 @@ async fn resolve_input(
         ));
     }
     crate::platforms::resolve(input, options).await
+}
+
+async fn resolve_douyin_cli_path(
+    cli_arg: Option<&std::path::Path>,
+    config_dir: &std::path::Path,
+) -> Result<Option<PathBuf>> {
+    if let Some(path) = cli_arg.filter(|p| !p.as_os_str().is_empty()) {
+        return Ok(Some(path.to_path_buf()));
+    }
+    if let Some(env_path) = env::var("EASYDL_DOUYIN_CLI").ok().and_then(non_empty) {
+        return Ok(Some(PathBuf::from(env_path)));
+    }
+    let config = crate::runtime_config::RuntimeConfig::load(config_dir).await?;
+    Ok(config.douyin_cli)
 }
 
 async fn run_runtime_config(
@@ -440,6 +619,10 @@ async fn run_runtime_config(
             println!("ffmpeg={}", value.to_string_lossy());
             printed = true;
         }
+        if let Some(value) = config.douyin_cli.as_deref() {
+            println!("douyinCli={}", value.to_string_lossy());
+            printed = true;
+        }
         if let Some(value) = config.concurrency {
             println!("concurrency={value}");
             printed = true;
@@ -475,6 +658,13 @@ fn validate_runtime_config_args(action: RuntimeConfigActionArg, args: &ExecuteAr
                 ));
             }
         }
+    }
+    if args.auth_interval_ms.is_some() || args.auth_timeout_seconds.is_some() {
+        return Err(AppError::new(
+            "cli.invalid_arguments",
+            "auth interval and timeout cannot be used with --config",
+            false,
+        ));
     }
     if args.execution.json_progress {
         return Err(AppError::new(
@@ -613,6 +803,13 @@ fn validate_bilibili_auth_args(action: BilibiliAuthActionArg, args: &ExecuteArgs
             false,
         ));
     }
+    if args.auth_interval_ms.is_some() || args.auth_timeout_seconds.is_some() {
+        return Err(AppError::new(
+            "cli.invalid_arguments",
+            "auth interval and timeout cannot be used with --config",
+            false,
+        ));
+    }
     if args.execution.json_progress {
         return Err(AppError::new(
             "cli.invalid_arguments",
@@ -624,6 +821,125 @@ fn validate_bilibili_auth_args(action: BilibiliAuthActionArg, args: &ExecuteArgs
         return Err(AppError::new(
             "cli.invalid_arguments",
             "download execution options cannot be used with --bilibili-auth",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+async fn run_douyin_auth(
+    action: BilibiliAuthActionArg,
+    args: ExecuteArgs,
+    douyin_cli_arg: Option<&std::path::Path>,
+    proxy: Option<String>,
+    context: &AppContext,
+) -> Result<bool> {
+    validate_douyin_auth_args(action, &args)?;
+    let config_dir = context
+        .config_dir
+        .clone()
+        .unwrap_or_else(crate::credentials::default_config_dir);
+    let configured_cli = resolve_douyin_cli_path(douyin_cli_arg, &config_dir).await?;
+    let cli = DouyinCli::discover(configured_cli.as_deref(), proxy).await?;
+    match action {
+        BilibiliAuthActionArg::Create => {
+            let result = cli.create_session().await?;
+            write_control_output(&result, &args.execution, || {
+                if result.logged_in {
+                    println!("Douyin CLI is already logged in");
+                } else {
+                    println!("Douyin QR login session created");
+                    if let Some(path) = result.qr_path.as_deref() {
+                        println!("QR image: {path}");
+                    }
+                    if let Some(url) = result.url.as_deref() {
+                        println!("QR URL: {url}");
+                    }
+                    if let Some(expires_at) = result.expires_at.as_deref() {
+                        println!("expiresAt: {expires_at}");
+                    }
+                }
+            })?;
+        }
+        BilibiliAuthActionArg::Poll => {
+            let result = cli.poll_session().await?;
+            write_control_output(&result, &args.execution, || {
+                println!("Douyin QR status: {} ({})", result.message, result.status);
+            })?;
+        }
+        BilibiliAuthActionArg::Wait => {
+            let result = cli
+                .wait_for_login(
+                    Duration::from_millis(args.auth_interval_ms.unwrap_or(2_000)),
+                    Duration::from_secs(args.auth_timeout_seconds.unwrap_or(180)),
+                )
+                .await?;
+            write_control_output(&result, &args.execution, || {
+                println!("Douyin login completed");
+            })?;
+        }
+        BilibiliAuthActionArg::Status => {
+            let result = cli.status().await?;
+            write_control_output(&result, &args.execution, || {
+                println!(
+                    "Douyin login: {}",
+                    if result.comments_ready {
+                        "ready"
+                    } else if result.logged_in {
+                        "logged in (missing comment scope or expired)"
+                    } else {
+                        "not logged in"
+                    }
+                );
+                if let Some(path) = result.cli_path.as_deref() {
+                    println!("cliPath: {path}");
+                }
+                if let Some(expires_at) = result.expires_at.as_deref() {
+                    println!("expiresAt: {expires_at}");
+                }
+            })?;
+        }
+        BilibiliAuthActionArg::Logout => {
+            let result = cli.logout().await?;
+            write_control_output(&result, &args.execution, || {
+                println!(
+                    "Douyin login cleared: {}",
+                    if result.cleared { "yes" } else { "no" }
+                );
+            })?;
+        }
+    }
+    Ok(true)
+}
+
+fn validate_douyin_auth_args(action: BilibiliAuthActionArg, args: &ExecuteArgs) -> Result<()> {
+    if action != BilibiliAuthActionArg::Wait
+        && (args.auth_interval_ms.is_some() || args.auth_timeout_seconds.is_some())
+    {
+        return Err(AppError::new(
+            "cli.invalid_arguments",
+            "auth interval and timeout are only valid for douyin auth wait",
+            false,
+        ));
+    }
+    if args.auth_interval_ms == Some(0) || args.auth_timeout_seconds == Some(0) {
+        return Err(AppError::new(
+            "cli.invalid_arguments",
+            "auth interval and timeout must be positive",
+            false,
+        ));
+    }
+    if args.execution.json_progress {
+        return Err(AppError::new(
+            "cli.invalid_arguments",
+            "--json-progress is only valid when executing a DownloadPlan",
+            false,
+        ));
+    }
+    if args.execution.has_download_overrides() {
+        return Err(AppError::new(
+            "cli.invalid_arguments",
+            "download execution options cannot be used with --douyin-auth",
             false,
         ));
     }
@@ -646,6 +962,7 @@ fn write_control_output(
 async fn run_execution(
     plan: DownloadPlan,
     args: ExecutionArgs,
+    dedupe: bool,
     proxy: Option<String>,
     cookies_path: Option<PathBuf>,
     context: &AppContext,
@@ -735,6 +1052,7 @@ async fn run_execution(
             chunk_size: args.chunk_size.unwrap_or(defaults.chunk_size),
             cookies_path,
             config_dir,
+            dedupe,
         },
         sink,
     )

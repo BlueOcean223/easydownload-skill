@@ -21,6 +21,7 @@ use crate::{
         MediaChoices, MediaKind, MediaRequirements, MediaView, OutputSpec, PlanSource,
         QualityChoice, SCHEMA_VERSION,
     },
+    douyin_cli::{CommentScanOptions, DouyinCli, DouyinCommentImage, comment_download_headers},
     errors::{AppError, Result},
     platforms::{AlbumOutput, PlanSelection, ResolveOptions},
 };
@@ -62,6 +63,7 @@ pub struct DouyinResolver {
     redirect_client: reqwest::Client,
     endpoints: Endpoints,
     credentials: CredentialStore,
+    proxy: Option<String>,
     extra_douyin_hosts: Vec<String>,
     extra_short_hosts: Vec<String>,
 }
@@ -128,12 +130,14 @@ impl DouyinResolver {
     ) -> Result<Self> {
         let page_client = build_client(&options, Policy::limited(10))?;
         let redirect_client = build_client(&options, Policy::none())?;
+        let proxy = options.proxy;
         let credentials = CredentialStore::new(options.config_dir, options.cookies_path);
         Ok(Self {
             page_client,
             redirect_client,
             endpoints,
             credentials,
+            proxy,
             extra_douyin_hosts,
             extra_short_hosts,
         })
@@ -142,6 +146,48 @@ impl DouyinResolver {
     pub async fn resolve(&self, input: &str) -> Result<DouyinMedia> {
         let aweme_id = self.parse_input(input).await?;
         self.fetch_media(&aweme_id).await
+    }
+
+    pub async fn resolve_comments(
+        &self,
+        input: &str,
+        douyin_cli_path: Option<&std::path::Path>,
+        scan_options: &CommentScanOptions,
+    ) -> Result<DouyinMedia> {
+        let aweme_id = self.parse_input(input).await?;
+        let fallback_author = extract_author_from_share_text(input);
+        let cli = DouyinCli::discover(douyin_cli_path, self.proxy.clone()).await?;
+        let outcome = cli
+            .scan_comment_images(&aweme_id, fallback_author.as_deref(), scan_options)
+            .await?;
+
+        let author = fallback_author.or_else(|| {
+            outcome
+                .images
+                .iter()
+                .find(|img| img.is_author)
+                .and_then(|img| img.author.clone())
+        });
+        let title = outcome
+            .video_meta
+            .title
+            .unwrap_or_else(|| format!("douyin_{aweme_id}"));
+        let mut warnings = outcome.warnings;
+        if !outcome.requires_login && outcome.images.is_empty() {
+            warnings.push("no watermark-free images found in scanned comments".to_owned());
+        }
+
+        Ok(DouyinMedia {
+            id: aweme_id,
+            title,
+            author,
+            cover: outcome.video_meta.cover,
+            kind: DouyinMediaKind::CommentImages {
+                images: outcome.images,
+                requires_login: outcome.requires_login,
+                warnings,
+            },
+        })
     }
 
     async fn parse_input(&self, input: &str) -> Result<String> {
@@ -626,8 +672,17 @@ pub struct DouyinMedia {
 
 #[derive(Debug, Clone)]
 enum DouyinMediaKind {
-    Video { streams: Vec<DouyinStream> },
-    Album { images: Vec<DouyinImage> },
+    Video {
+        streams: Vec<DouyinStream>,
+    },
+    Album {
+        images: Vec<DouyinImage>,
+    },
+    CommentImages {
+        images: Vec<DouyinCommentImage>,
+        requires_login: bool,
+        warnings: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -655,11 +710,16 @@ impl DouyinMedia {
         match &self.kind {
             DouyinMediaKind::Video { streams } => !streams.is_empty(),
             DouyinMediaKind::Album { images } => !images.is_empty(),
+            DouyinMediaKind::CommentImages {
+                images,
+                requires_login,
+                ..
+            } => *requires_login || !images.is_empty(),
         }
     }
 
     pub fn inspect(&self) -> InspectDocument {
-        let (kind, qualities, images) = match &self.kind {
+        let (kind, qualities, images, requires_login, warnings) = match &self.kind {
             DouyinMediaKind::Video { streams } => (
                 MediaKind::Video,
                 streams
@@ -675,6 +735,8 @@ impl DouyinMedia {
                     })
                     .collect(),
                 Vec::new(),
+                false,
+                Vec::new(),
             ),
             DouyinMediaKind::Album { images } => (
                 MediaKind::Album,
@@ -686,8 +748,37 @@ impl DouyinMedia {
                         index: (image.index + 1) as u32,
                         width: image.width,
                         height: image.height,
+                        ..ImageChoice::default()
                     })
                     .collect(),
+                false,
+                Vec::new(),
+            ),
+            DouyinMediaKind::CommentImages {
+                images,
+                requires_login,
+                warnings,
+            } => (
+                MediaKind::Album,
+                Vec::new(),
+                images
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, image)| ImageChoice {
+                        id: format!("comment-{}", idx + 1),
+                        index: (idx + 1) as u32,
+                        width: image.width,
+                        height: image.height,
+                        comment_id: Some(image.comment_id.clone()),
+                        author: image.author.clone(),
+                        is_author: Some(image.is_author),
+                        is_reply: Some(image.is_reply),
+                        digg_count: Some(image.digg_count),
+                        text: image.text.clone(),
+                    })
+                    .collect(),
+                *requires_login,
+                warnings.clone(),
             ),
         };
         InspectDocument {
@@ -706,15 +797,16 @@ impl DouyinMedia {
                 images,
             },
             requirements: MediaRequirements {
-                login: false,
+                login: requires_login,
                 ffmpeg: false,
             },
-            warnings: Vec::new(),
+            warnings,
         }
     }
 
     pub fn create_plan(&self, selection: &PlanSelection) -> Result<DownloadPlan> {
-        let tasks = match &self.kind {
+        let now = OffsetDateTime::now_utc();
+        let (tasks, expires_at) = match &self.kind {
             DouyinMediaKind::Video { streams } => {
                 let stream = pick_stream(streams, selection.quality.as_deref().unwrap_or("best"))?;
                 let relative_path = selection.output.clone().unwrap_or_else(|| {
@@ -724,18 +816,37 @@ impl DouyinMedia {
                         extension_from_url(&stream.urls[0], "mp4")
                     )
                 });
-                vec![DownloadTask::File {
-                    id: self.id.clone(),
-                    sources: download_sources(&stream.urls),
-                    output: OutputSpec { relative_path },
-                }]
+                (
+                    vec![DownloadTask::File {
+                        id: self.id.clone(),
+                        sources: download_sources(&stream.urls),
+                        output: OutputSpec { relative_path },
+                    }],
+                    None,
+                )
             }
-            DouyinMediaKind::Album { images } => self.create_album_tasks(images, selection)?,
+            DouyinMediaKind::Album { images } => {
+                (self.create_album_tasks(images, selection)?, None)
+            }
+            DouyinMediaKind::CommentImages {
+                images,
+                requires_login,
+                ..
+            } => {
+                if *requires_login {
+                    return Err(AppError::new(
+                        "auth.required",
+                        "douyin-open-cli login required; run `easydl execute --douyin-auth create --json`",
+                        false,
+                    ));
+                }
+                self.create_comment_image_tasks(images, selection, now)?
+            }
         };
         let plan = DownloadPlan {
             schema_version: SCHEMA_VERSION,
-            created_at: OffsetDateTime::now_utc(),
-            expires_at: None,
+            created_at: now,
+            expires_at,
             source: PlanSource {
                 platform: "douyin".to_owned(),
                 media_id: self.id.clone(),
@@ -744,6 +855,89 @@ impl DouyinMedia {
         };
         plan.validate()?;
         Ok(plan)
+    }
+
+    fn create_comment_image_tasks(
+        &self,
+        images: &[DouyinCommentImage],
+        selection: &PlanSelection,
+        now: OffsetDateTime,
+    ) -> Result<(Vec<DownloadTask>, Option<OffsetDateTime>)> {
+        if images.is_empty() {
+            return Err(AppError::new(
+                "platform.no_media",
+                "no watermark-free images found in douyin comments",
+                false,
+            ));
+        }
+        let selected = select_comment_images(images, selection.images.as_deref())?;
+        let default_expires = now + time::Duration::minutes(10);
+        let earliest_url_expiry = selected
+            .iter()
+            .filter_map(|(_, img)| img.earliest_expires_at)
+            .filter(|dt| *dt > now)
+            .min();
+        let expires_at = Some(match earliest_url_expiry {
+            Some(url_exp) => url_exp.min(default_expires),
+            None => default_expires,
+        });
+        let headers = comment_download_headers();
+        let stem = format!("{}_comments", self.file_stem());
+
+        let tasks = match selection.album_output {
+            AlbumOutput::Zip => {
+                let entries = selected
+                    .iter()
+                    .map(|(idx, img)| ArchiveEntry {
+                        id: format!("comment-{}", idx + 1),
+                        path: comment_image_filename(*idx, img),
+                        sources: img
+                            .urls
+                            .iter()
+                            .map(|url| DownloadSource {
+                                url: url.clone(),
+                                headers: headers.clone(),
+                                auth_ref: None,
+                            })
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>();
+                let relative_path = selection
+                    .output
+                    .clone()
+                    .unwrap_or_else(|| format!("{stem}.zip"));
+                vec![DownloadTask::Archive {
+                    id: format!("{}-comments", self.id),
+                    entries,
+                    output: OutputSpec { relative_path },
+                }]
+            }
+            AlbumOutput::Directory => {
+                let directory = selection.output.clone().unwrap_or(stem);
+                selected
+                    .iter()
+                    .map(|(idx, img)| DownloadTask::File {
+                        id: format!("{}:comment-{}", self.id, idx + 1),
+                        sources: img
+                            .urls
+                            .iter()
+                            .map(|url| DownloadSource {
+                                url: url.clone(),
+                                headers: headers.clone(),
+                                auth_ref: None,
+                            })
+                            .collect(),
+                        output: OutputSpec {
+                            relative_path: format!(
+                                "{directory}/{}",
+                                comment_image_filename(*idx, img)
+                            ),
+                        },
+                    })
+                    .collect()
+            }
+        };
+        Ok((tasks, expires_at))
     }
 
     fn create_album_tasks(
@@ -1059,6 +1253,72 @@ fn select_images<'a>(
             })
         })
         .collect()
+}
+
+fn select_comment_images<'a>(
+    images: &'a [DouyinCommentImage],
+    selection: Option<&[u32]>,
+) -> Result<Vec<(usize, &'a DouyinCommentImage)>> {
+    let Some(selection) = selection.filter(|selection| !selection.is_empty()) else {
+        return Ok(images.iter().enumerate().collect());
+    };
+    let indexes = selection
+        .iter()
+        .map(|index| *index as usize)
+        .collect::<BTreeSet<_>>();
+    indexes
+        .into_iter()
+        .map(|index| {
+            images.get(index).map(|img| (index, img)).ok_or_else(|| {
+                AppError::new(
+                    "selection.image_out_of_range",
+                    format!(
+                        "douyin comment image index out of range: {} (total {})",
+                        index + 1,
+                        images.len()
+                    ),
+                    false,
+                )
+                .with_context("requested", index + 1)
+                .with_context("total", images.len())
+            })
+        })
+        .collect()
+}
+
+fn comment_image_filename(index: usize, img: &DouyinCommentImage) -> String {
+    let role = if img.is_author { "author" } else { "user" };
+    let dims = match (img.width, img.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => format!("_{w}x{h}"),
+        _ => String::new(),
+    };
+    let safe_cid = img
+        .comment_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect::<String>();
+    let cid_part = if safe_cid.is_empty() {
+        "comment".to_owned()
+    } else {
+        safe_cid
+    };
+    let ext = extension_from_url(&img.urls[0], "jpg");
+    format!(
+        "{:02}_{role}{dims}_digg{}_{cid_part}.{ext}",
+        index + 1,
+        img.digg_count
+    )
+}
+
+fn extract_author_from_share_text(input: &str) -> Option<String> {
+    static AUTHOR_RE: OnceLock<Regex> = OnceLock::new();
+    let re = AUTHOR_RE
+        .get_or_init(|| Regex::new(r"【([^】]{1,60})的作品】").expect("valid author share regex"));
+    re.captures(input)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 fn sort_streams(mut streams: Vec<DouyinStream>) -> Vec<DouyinStream> {

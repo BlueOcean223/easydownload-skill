@@ -15,7 +15,7 @@ Rust v0.2 已是本项目唯一实现，提供 macOS、Linux（静态 musl）和
 - 自动识别分享文本、短链、完整链接和平台 ID。
 - 快手视频、单图、横版/竖版图集。
 - 小红书视频、图集和 Live Photo sidecar。
-- 抖音视频、图文、临时 ttwid retry、web detail fallback 和受控清晰度探测。
+- 抖音视频、图文、评论区无水印原图（依赖 `douyin-open-cli`，支持楼中楼与 SHA-256 去重）、临时 ttwid retry、web detail fallback 和受控清晰度探测。
 - B站普通视频、多P、番剧、合集、series/list、Cheese 课程、字幕和工房 ZIP。
 - DASH video/audio 下载及 ffmpeg 无转码合并。
 - file、archive、mux 三类 Plan v2 task。
@@ -73,6 +73,7 @@ cat plan.json | easydl execute - --json-progress
 easydl download '<链接>' --json-progress
 easydl download '<链接>' --quality 1080p --output-dir ./downloads --json
 easydl download '<图集链接>' --images 1-5 --album-output directory --json
+easydl download '<抖音链接>' --comments --author-only --album-output directory --json-progress
 easydl download '<B站合集链接>' --all-parts --ffmpeg /path/to/ffmpeg --json-progress
 ```
 
@@ -118,6 +119,7 @@ CLI > environment > config.json > defaults
 
 - `output-dir`
 - `ffmpeg`
+- `douyin-cli`
 - `concurrency`
 - `chunk-concurrency`
 
@@ -132,6 +134,7 @@ easydl execute --config get --json
 
 - `EASYDL_OUTPUT_DIR`
 - `EASYDL_FFMPEG`
+- `EASYDL_DOUYIN_CLI`
 - `EASYDL_CONCURRENCY`
 - `EASYDL_CHUNK_CONCURRENCY`
 - `EASYDL_PROXY`

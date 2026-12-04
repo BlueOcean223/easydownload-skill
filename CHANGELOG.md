@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **抖音评论区与楼中楼无水印原图抓取（基于 `douyin-open-cli`）**：
+  - `inspect` / `plan` / `download` 新增 `--comments` 及其筛选参数（`--comment-mode top|smart|all`、`--author-only`、`--max-comment-pages`、`--max-reply-threads`），支持 5 并发扫描楼中楼回复、优先取 `origin_url` 无水印原图并自动忽略 `sticker` 表情包与带水印链接。
+  - 复用既有 `execute` 动词新增 `--douyin-auth create|poll|wait|status|logout` 扫码登录管理，以及全局 `--douyin-cli`、`EASYDL_DOUYIN_CLI` 与 `execute --config set --config-key douyin-cli` 路径配置。
+  - 下载执行器新增 `--dedupe` / `--no-dedupe` 内容级 SHA-256 去重（ZIP 归档与目录多文件模式均生效，`download --comments` 默认开启），自动跳过作者重复回复上传的字节相同原图。
+  - `douyin-open-cli` 调用增加对瞬时网关 HTTP 5xx / 超时的自动重试，并补全集成测试与 `SKILL.md` / `README.md` 文档。
+
 ## [0.2.1] - 2026-12-03
 
 ### Added

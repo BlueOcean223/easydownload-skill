@@ -548,6 +548,7 @@ fn image_choice(image: &KuaishouImage) -> ImageChoice {
         index: (image.index + 1) as u32,
         width: image.width,
         height: image.height,
+        ..ImageChoice::default()
     }
 }
 

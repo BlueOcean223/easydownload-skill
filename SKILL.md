@@ -47,8 +47,9 @@ download  plan + execute
 |---|---|
 | 先看清晰度 / 分P / 图片数量 | `inspect --json` |
 | 常规下载（默认路径） | `download --json-progress` |
+| 抖音评论区无水印原图（需 `douyin-open-cli`） | `inspect --comments --json` → `download --comments --json-progress` |
 | 需要审查、延迟执行，或用浏览器补可信 CDN URL | `plan` → `execute` |
-| B站登录、本地配置 | `execute --bilibili-auth …` / `execute --config …` |
+| B站/抖音 CLI 登录、本地配置 | `execute --bilibili-auth …` / `execute --douyin-auth …` / `execute --config …` |
 
 默认走 `inspect` → `download`，不要无理由拆成 plan + execute。
 
@@ -156,6 +157,11 @@ Selector（`plan` / `download`）：
 | `--images LIST` | 1-based，支持 `1,3-5`，自动去重排序 |
 | `--album-output zip\|directory` | 默认 `zip` |
 | `--output RELATIVE_PATH` | 相对 output root 的输出路径 |
+| `--comments` | 抖音专用：通过 `douyin-open-cli` 抓取评论区无水印原图（自动忽略表情包） |
+| `--comment-mode top\|smart\|all` | 评论扫描策略：仅一级 / 智能楼中楼（默认）/ 全量楼中楼 |
+| `--author-only` | 仅保留作品作者在评论区/楼中楼发布的图片 |
+| `--max-comment-pages N` | 一级评论最大翻页数（每页 50 条，默认 20） |
+| `--max-reply-threads N` | 最多扫描的楼中楼条数（smart 默认 200，all 默认 500） |
 
 执行（`execute` / `download`）：
 
@@ -166,6 +172,7 @@ Selector（`plan` / `download`）：
 | `--ffmpeg PATH` | mux task 使用的 ffmpeg |
 | `--concurrency N` / `--chunk-concurrency N` | task 并发 / 分片并发 |
 | `--multipart-threshold BYTES` / `--chunk-size BYTES` | 分片下载阈值和分片大小 |
+| `--dedupe` / `--no-dedupe` | 按 SHA-256 跳过字节完全重复的图片（`download --comments` 默认开启） |
 | `--json` / `--json-progress` | 最终汇总 / NDJSON 事件流，两者互斥 |
 
 全局（放在 `easydl` 之后）：
@@ -173,6 +180,7 @@ Selector（`plan` / `download`）：
 | 参数 | 说明 |
 |---|---|
 | `--cookies PATH` | raw Cookie Header 文件或 Netscape cookies.txt |
+| `--douyin-cli PATH` | `douyin-open-cli` 可执行文件路径（也可设 `EASYDL_DOUYIN_CLI` 或 `config` `douyin-cli`） |
 | `--proxy URL` | HTTP / SOCKS 代理 |
 
 约束：
@@ -289,6 +297,49 @@ easydl --cookies /secure/path/cookies.txt download '<链接>' --json-progress
 
 Netscape 文件会按请求 URL 的 domain、path、secure 和 expiry 过滤。显式 cookies 文件优先于已有 B站 auth.json。
 
+## 抖音评论区无水印原图（依赖 `douyin-open-cli`）
+
+抓取抖音视频/图集评论区及楼中楼的无水印原图（自动取 `origin_url`、忽略 `sticker` 表情包，并在下载时默认按 SHA-256 去重作者重复回复的相同原图）。
+
+### 1. 检查或扫码登录 `douyin-open-cli`
+
+```bash
+# 查看 CLI 检测状态与登录状态
+easydl execute --douyin-auth status --json
+
+# 创建二维码（返回 qrPath 本地 PNG 与 url）
+easydl execute --douyin-auth create --json
+
+# 展示 qrPath 给用户用抖音 App 扫码后，单次 poll 或阻塞 wait
+easydl execute --douyin-auth poll --json
+easydl execute --douyin-auth wait --json
+
+# 退出登录
+easydl execute --douyin-auth logout --json
+```
+
+若本机尚未安装 `douyin-open-cli`，会返回 `douyin_cli.not_found`；可用 `--douyin-cli PATH`、`EASYDL_DOUYIN_CLI` 或 `easydl execute --config set --config-key douyin-cli --config-value <PATH> --json` 指定路径。
+
+### 2. Inspect 与下载评论区图片
+
+```bash
+# 扫描评论区和楼中楼，查看作者/点赞/尺寸等安全元数据（不含 CDN 直链）
+easydl inspect '<抖音分享文本或链接>' --comments --json
+easydl inspect '<抖音分享文本或链接>' --comments --author-only --json
+
+# 下载全部无水印原图（默认 ZIP 且开启 SHA-256 去重）
+easydl download '<抖音分享文本或链接>' --comments --json-progress
+
+# 只下作者原图并保存为目录独立文件
+easydl download '<抖音分享文本或链接>' --comments --author-only --album-output directory --json-progress
+
+# 仅下载指定编号的图片，或关闭去重
+easydl download '<抖音分享文本或链接>' --comments --images 1-5 --json-progress
+easydl download '<抖音分享文本或链接>' --comments --no-dedupe --json-progress
+```
+
+当 `inspect --comments --json` 返回 `requirements.login: true` 时，先引导用户完成 `--douyin-auth create` 扫码，再执行 `download --comments`。被 SHA-256 去重跳过的图片会记录在 `skipped[]`（`reason.code: "download.duplicate_content"`）。
+
 ## Runtime config
 
 ```bash
@@ -296,6 +347,7 @@ easydl execute --config get --json
 
 easydl execute --config set --config-key output-dir --config-value ./downloads --json
 easydl execute --config set --config-key ffmpeg --config-value /path/to/ffmpeg --json
+easydl execute --config set --config-key douyin-cli --config-value /path/to/douyin-open-cli --json
 easydl execute --config set --config-key concurrency --config-value 4 --json
 easydl execute --config set --config-key chunk-concurrency --config-value 4 --json
 ```
@@ -344,6 +396,7 @@ EASYDL_CONFIG_DIR > XDG_CONFIG_HOME/easydl > ~/.config/easydl
 
 - 分享文本、`v.douyin.com`、video/note/share URL、裸 aweme id
 - 视频、图文 ZIP/directory、sidecar video
+- 评论区与楼中楼无水印原图（`--comments`，依赖 `douyin-open-cli`，自动忽略表情包并默认按 SHA-256 去重）
 - 不可信 play endpoint 必须经过 Range probing 才能进入 Plan
 
 **B站**
@@ -393,6 +446,7 @@ EASYDL_CONFIG_DIR > XDG_CONFIG_HOME/easydl > ~/.config/easydl
 - `platform.no_streams`：内容可能已删除、受限或仅 App 可看；抖音可考虑浏览器辅助 fallback
 - `selection.quality_not_found` / `selection.part_out_of_range` / `selection.image_out_of_range`
 - `ffmpeg.not_found` / `ffmpeg.failed`
+- `douyin_cli.not_found` / `douyin_cli.failed` / `douyin_cli.timeout`
 - `plan.expired` / `plan.secret_header`
 - `download.sources_exhausted`
 - `http.forbidden` / `http.unauthorized` / `http.rate_limited`

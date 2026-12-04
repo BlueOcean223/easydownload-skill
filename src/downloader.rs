@@ -2,6 +2,7 @@ mod archive;
 mod ffmpeg;
 
 use std::{
+    collections::HashSet,
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -21,7 +22,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::{
     fs::{self, OpenOptions},
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     time::sleep,
 };
 use url::Url;
@@ -80,6 +81,7 @@ pub struct ExecuteOptions {
     pub chunk_size: u64,
     pub cookies_path: Option<PathBuf>,
     pub config_dir: PathBuf,
+    pub dedupe: bool,
 }
 
 impl Default for ExecuteOptions {
@@ -96,6 +98,7 @@ impl Default for ExecuteOptions {
             chunk_size: 8 * 1024 * 1024,
             cookies_path: None,
             config_dir: crate::credentials::default_config_dir(),
+            dedupe: false,
         }
     }
 }
@@ -115,6 +118,7 @@ struct DownloadExecutor {
     client: reqwest::Client,
     credentials: CredentialStore,
     sink: Arc<dyn EventSink>,
+    seen_hashes: Arc<Mutex<HashSet<[u8; 32]>>>,
 }
 
 impl DownloadExecutor {
@@ -154,6 +158,7 @@ impl DownloadExecutor {
             client,
             credentials,
             sink,
+            seen_hashes: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -243,6 +248,7 @@ impl DownloadExecutor {
                 &relative_path,
                 output_root,
                 self.options.collision,
+                self.options.dedupe,
             )
             .await
         {
@@ -326,6 +332,7 @@ impl DownloadExecutor {
                         &staging_path,
                         &parts_root,
                         CollisionPolicy::Skip,
+                        false,
                     )
                     .await;
                 (index, entry, entry_task_id, result)
@@ -340,16 +347,57 @@ impl DownloadExecutor {
 
         let mut files = Vec::new();
         let mut failed_entries = Vec::new();
+        let mut archive_hashes = HashSet::<[u8; 32]>::new();
         for (_, entry, entry_task_id, result) in entry_outcomes {
             match result {
-                Ok(FileOutcome::Artifact(artifact)) => files.push(archive::ArchiveFile {
-                    name: entry.path,
-                    path: PathBuf::from(artifact.path),
-                }),
-                Ok(FileOutcome::Skipped(skipped)) => files.push(archive::ArchiveFile {
-                    name: entry.path,
-                    path: PathBuf::from(skipped.path),
-                }),
+                Ok(FileOutcome::Artifact(artifact)) => {
+                    let entry_path = PathBuf::from(artifact.path);
+                    if self.options.dedupe {
+                        let digest = sha256_file(&entry_path).await?;
+                        if !archive_hashes.insert(digest) {
+                            self.record_skipped(
+                                outcome,
+                                SkippedRecord {
+                                    task_id: entry_task_id,
+                                    path: entry.path,
+                                    reason: SkipInfo {
+                                        code: "download.duplicate_content".to_owned(),
+                                        message: "duplicate content skipped (sha256)".to_owned(),
+                                    },
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    files.push(archive::ArchiveFile {
+                        name: entry.path,
+                        path: entry_path,
+                    });
+                }
+                Ok(FileOutcome::Skipped(skipped)) => {
+                    let entry_path = PathBuf::from(skipped.path);
+                    if self.options.dedupe {
+                        let digest = sha256_file(&entry_path).await?;
+                        if !archive_hashes.insert(digest) {
+                            self.record_skipped(
+                                outcome,
+                                SkippedRecord {
+                                    task_id: entry_task_id,
+                                    path: entry.path,
+                                    reason: SkipInfo {
+                                        code: "download.duplicate_content".to_owned(),
+                                        message: "duplicate content skipped (sha256)".to_owned(),
+                                    },
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    files.push(archive::ArchiveFile {
+                        name: entry.path,
+                        path: entry_path,
+                    });
+                }
                 Err(error) => {
                     failed_entries.push(entry.id.clone());
                     self.record_failure(
@@ -466,6 +514,7 @@ impl DownloadExecutor {
                         &staging_path,
                         &parts_root,
                         CollisionPolicy::Skip,
+                        false,
                     )
                     .await;
                 (index, track, track_task_id, result)
@@ -563,11 +612,18 @@ impl DownloadExecutor {
         relative_path: &str,
         output_root: &Path,
         collision: CollisionPolicy,
+        dedupe_file: bool,
     ) -> Result<FileOutcome> {
         let prepared = prepare_target(output_root, relative_path, collision).await?;
         let target = match prepared {
             PreparedTarget::Ready(path) => path,
             PreparedTarget::Skipped(path) => {
+                if dedupe_file
+                    && let Ok(digest) = sha256_file(&path).await
+                    && let Ok(mut seen) = self.seen_hashes.lock()
+                {
+                    seen.insert(digest);
+                }
                 return Ok(FileOutcome::Skipped(SkippedRecord {
                     task_id: task_id.to_owned(),
                     path: path.to_string_lossy().to_string(),
@@ -614,6 +670,28 @@ impl DownloadExecutor {
                     .await
                 {
                     Ok(()) => {
+                        if dedupe_file {
+                            let digest = sha256_file(&part_path).await?;
+                            let is_unique = self
+                                .seen_hashes
+                                .lock()
+                                .map(|mut seen| seen.insert(digest))
+                                .unwrap_or(true);
+                            if !is_unique {
+                                let _ = remove_file_if_exists(&part_path).await;
+                                let _ = remove_file_if_exists(&sidecar_path).await;
+                                let _ = remove_file_if_exists(&concat_path).await;
+                                let _ = remove_dir_if_exists(&parts_dir).await;
+                                return Ok(FileOutcome::Skipped(SkippedRecord {
+                                    task_id: task_id.to_owned(),
+                                    path: target.to_string_lossy().to_string(),
+                                    reason: SkipInfo {
+                                        code: "download.duplicate_content".to_owned(),
+                                        message: "duplicate content skipped (sha256)".to_owned(),
+                                    },
+                                }));
+                            }
+                        }
                         fs::rename(&part_path, &target).await.map_err(|error| {
                             AppError::filesystem("finalize download", &target, &error)
                         })?;
@@ -2317,6 +2395,25 @@ async fn remove_file_if_exists(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(AppError::filesystem("remove file", path, &error)),
     }
+}
+
+async fn sha256_file(path: &Path) -> Result<[u8; 32]> {
+    let mut file = fs::File::open(path)
+        .await
+        .map_err(|error| AppError::filesystem("open file for dedupe", path, &error))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .await
+            .map_err(|error| AppError::filesystem("read file for dedupe", path, &error))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher.finalize().into())
 }
 
 fn build_headers(values: &std::collections::BTreeMap<String, String>) -> Result<HeaderMap> {

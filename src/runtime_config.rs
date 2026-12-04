@@ -15,6 +15,8 @@ pub(crate) struct RuntimeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ffmpeg: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub douyin_cli: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrency: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_concurrency: Option<usize>,
@@ -24,6 +26,7 @@ pub(crate) struct RuntimeConfig {
 pub(crate) enum RuntimeConfigKey {
     OutputDir,
     Ffmpeg,
+    DouyinCli,
     Concurrency,
     ChunkConcurrency,
 }
@@ -58,6 +61,9 @@ impl RuntimeConfig {
             }
             RuntimeConfigKey::Ffmpeg => {
                 config.ffmpeg = Some(parse_path(value, "ffmpeg")?);
+            }
+            RuntimeConfigKey::DouyinCli => {
+                config.douyin_cli = Some(parse_path(value, "douyinCli")?);
             }
             RuntimeConfigKey::Concurrency => {
                 config.concurrency = Some(parse_positive_usize(value, "concurrency")?);
@@ -98,6 +104,10 @@ impl RuntimeConfig {
             .is_some_and(|path| path.as_os_str().is_empty())
             || self
                 .ffmpeg
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+            || self
+                .douyin_cli
                 .as_ref()
                 .is_some_and(|path| path.as_os_str().is_empty())
         {

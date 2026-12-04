@@ -565,6 +565,7 @@ impl XiaohongshuMedia {
                         index: (image.index + 1) as u32,
                         width: image.width,
                         height: image.height,
+                        ..ImageChoice::default()
                     })
                     .collect(),
             ),
