@@ -7,7 +7,11 @@ use tokio::time::sleep;
 use url::Url;
 
 use crate::{
-    credentials::{CredentialStore, default_config_dir},
+    build_proxy,
+    credentials::{
+        CredentialStore, is_valid_cookie_value, missing_config_dir_error,
+        resolve_default_config_dir,
+    },
     errors::{AppError, Result},
     private_fs,
 };
@@ -100,24 +104,26 @@ impl BilibiliAuthClient {
         }
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(5));
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(proxy) = proxy
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            builder = builder.proxy(
-                reqwest::Proxy::all(proxy)
-                    .map_err(|_| AppError::new("proxy.invalid", "invalid proxy URL", false))?,
-            );
+            builder = builder.proxy(build_proxy(proxy)?);
         }
         let client = builder
             .build()
             .map_err(|error| AppError::http_request(&error))?;
+        let config_dir = match config_dir {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            Some(_) => return Err(missing_config_dir_error()),
+            None => resolve_default_config_dir()?,
+        };
         Ok(Self {
             client,
             base_url,
-            store: CredentialStore::new(config_dir.unwrap_or_else(default_config_dir), None),
+            store: CredentialStore::new(config_dir, None),
         })
     }
 
@@ -132,6 +138,20 @@ impl BilibiliAuthClient {
             .url
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| qr_create_error(&payload.message, payload.code))?;
+        let parsed_qr_url = Url::parse(&url).map_err(|_| {
+            AppError::new(
+                "auth.qr_create_failed",
+                "bilibili QR login URL is malformed",
+                false,
+            )
+        })?;
+        if parsed_qr_url.scheme() != "https" || parsed_qr_url.host_str().is_none() {
+            return Err(AppError::new(
+                "auth.qr_create_failed",
+                "bilibili QR login URL must use HTTPS",
+                false,
+            ));
+        }
         let key = data
             .qrcode_key
             .filter(|value| valid_session_id(value))
@@ -140,6 +160,7 @@ impl BilibiliAuthClient {
             return Err(qr_create_error(&payload.message, payload.code));
         }
         let config_dir = self.store.config_dir().to_path_buf();
+        private_fs::create_private_dir(&config_dir).await?;
         let qr_dir = config_dir.join("qrcode");
         private_fs::create_private_dir(&qr_dir).await?;
         let qr_path = qr_dir.join(format!("{key}.png"));
@@ -184,9 +205,14 @@ impl BilibiliAuthClient {
             .collect::<Vec<_>>();
         let text = read_limited_text(response, MAX_RESPONSE_BYTES).await?;
         let payload: QrPollResponse = serde_json::from_str(&text).map_err(|error| {
+            // Avoid echoing secret cookie values from malformed responses.
             AppError::new(
                 "platform.invalid_response",
-                format!("invalid bilibili QR poll response: {error}"),
+                format!(
+                    "invalid bilibili QR poll response at line {}, column {}",
+                    error.line(),
+                    error.column()
+                ),
                 false,
             )
         })?;
@@ -218,16 +244,23 @@ impl BilibiliAuthClient {
             .find(|(name, _)| name == "SESSDATA")
             .map(|(_, value)| percent_decode_to_string(value));
         if code == 0 {
-            let sess_data = sess_data.as_deref().ok_or_else(|| {
-                AppError::new(
-                    "auth.invalid_response",
-                    "bilibili QR login succeeded but SESSDATA was not found",
-                    false,
-                )
-            })?;
+            let sess_data = sess_data
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    AppError::new(
+                        "auth.invalid_response",
+                        "bilibili QR login succeeded but SESSDATA was not found",
+                        false,
+                    )
+                })?;
             self.store
                 .save_bilibili_auth(sess_data, cookie_header.as_deref())
                 .await?;
+            self.remove_qr_artifact(session_id).await;
+        } else if code == 86038 {
+            self.remove_qr_artifact(session_id).await;
         }
         Ok(BilibiliQrPollResult {
             session_id: session_id.to_owned(),
@@ -245,27 +278,58 @@ impl BilibiliAuthClient {
         interval: Duration,
         timeout: Duration,
     ) -> Result<BilibiliQrPollResult> {
+        let interval = if interval.is_zero() {
+            Duration::from_millis(50)
+        } else {
+            interval
+        };
         let started = std::time::Instant::now();
         loop {
-            let result = self.poll_session(session_id).await?;
-            if result.logged_in {
-                return Ok(result);
-            }
-            if result.code == 86038 {
-                return Err(AppError::new(
-                    "auth.qr_expired",
-                    "bilibili QR code expired",
-                    false,
-                ));
-            }
-            if started.elapsed() >= timeout {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                self.remove_qr_artifact(session_id).await;
                 return Err(AppError::new(
                     "auth.timeout",
                     "bilibili QR login timed out",
                     true,
                 ));
             }
-            sleep(interval).await;
+            let result = tokio::time::timeout(remaining, self.poll_session(session_id))
+                .await
+                .map_err(|_| {
+                    AppError::new("auth.timeout", "bilibili QR login timed out", true)
+                })??;
+            if result.logged_in {
+                return Ok(result);
+            }
+            match result.code {
+                86038 => {
+                    return Err(AppError::new(
+                        "auth.qr_expired",
+                        "bilibili QR code expired",
+                        false,
+                    ));
+                }
+                86090 | 86101 => {}
+                other => {
+                    return Err(AppError::new(
+                        "auth.remote_error",
+                        format!("bilibili QR login failed: {}", result.message),
+                        false,
+                    )
+                    .with_context("remoteCode", other));
+                }
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                self.remove_qr_artifact(session_id).await;
+                return Err(AppError::new(
+                    "auth.timeout",
+                    "bilibili QR login timed out",
+                    true,
+                ));
+            }
+            sleep(interval.min(remaining)).await;
         }
     }
 
@@ -279,11 +343,43 @@ impl BilibiliAuthClient {
     }
 
     pub async fn logout(&self) -> Result<BilibiliLogoutResult> {
+        let cleared = self.store.clear_bilibili_auth().await?;
+        self.clear_qr_artifacts().await;
         Ok(BilibiliLogoutResult {
             platform: "bilibili".to_owned(),
             logged_in: false,
-            cleared: self.store.clear_bilibili_auth().await?,
+            cleared,
         })
+    }
+
+    async fn remove_qr_artifact(&self, session_id: &str) {
+        let trimmed = session_id.trim();
+        if !valid_session_id(trimmed) {
+            return;
+        }
+        let path = self
+            .store
+            .config_dir()
+            .join("qrcode")
+            .join(format!("{trimmed}.png"));
+        let _ = tokio::fs::remove_file(path).await;
+    }
+
+    async fn clear_qr_artifacts(&self) {
+        let qr_dir = self.store.config_dir().join("qrcode");
+        let Ok(mut entries) = tokio::fs::read_dir(&qr_dir).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+            {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(&self, url: Url) -> Result<T> {
@@ -375,6 +471,8 @@ fn extract_login_cookies(set_cookies: &[String], redirect_url: &str) -> Vec<(Str
     let mut seen = std::collections::BTreeSet::new();
     for name in LOGIN_COOKIE_NAMES {
         if let Some(value) = raw_query_value(redirect_url, name)
+            && !value.is_empty()
+            && is_valid_cookie_value(&value)
             && seen.insert((*name).to_owned())
         {
             output.push(((*name).to_owned(), value));
@@ -384,13 +482,17 @@ fn extract_login_cookies(set_cookies: &[String], redirect_url: &str) -> Vec<(Str
         if seen.contains(*name) {
             continue;
         }
-        let marker = format!("{name}=");
         let value = set_cookies.iter().find_map(|header| {
-            header
-                .split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
-                .find_map(|part| part.strip_prefix(&marker))
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
+            // Only parse the cookie-pair before the first ';', preserving commas
+            // inside values such as Bilibili SESSDATA.
+            let pair = header.split(';').next()?.trim();
+            let (cookie_name, cookie_value) = pair.split_once('=')?;
+            let cookie_name = cookie_name.trim();
+            let cookie_value = cookie_value.trim();
+            (cookie_name == *name
+                && !cookie_value.is_empty()
+                && is_valid_cookie_value(cookie_value))
+            .then(|| cookie_value.to_owned())
         });
         if let Some(value) = value {
             seen.insert((*name).to_owned());
@@ -404,7 +506,8 @@ fn raw_query_value(value: &str, name: &str) -> Option<String> {
     let query = value.split_once('?')?.1.split('#').next()?;
     query.split('&').find_map(|pair| {
         let (key, value) = pair.split_once('=')?;
-        key.eq_ignore_ascii_case(name).then(|| value.to_owned())
+        let trimmed = value.trim();
+        (key.eq_ignore_ascii_case(name) && !trimmed.is_empty()).then(|| trimmed.to_owned())
     })
 }
 

@@ -3,9 +3,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    credentials::missing_config_dir_error,
     errors::{AppError, Result},
     private_fs,
 };
+
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_CONCURRENCY: usize = 64;
+pub(crate) const MAX_CHUNK_CONCURRENCY: usize = 32;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -33,13 +38,15 @@ pub(crate) enum RuntimeConfigKey {
 
 impl RuntimeConfig {
     pub(crate) async fn load(config_dir: &Path) -> Result<Self> {
+        if config_dir.as_os_str().is_empty() {
+            return Err(missing_config_dir_error());
+        }
         let path = config_dir.join("config.json");
-        let text = match tokio::fs::read_to_string(&path).await {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(error) => return Err(AppError::filesystem("read runtime config", &path, &error)),
+        let Some(text) =
+            private_fs::read_private_file_to_string(&path, MAX_CONFIG_BYTES, "read runtime config")
+                .await?
+        else {
+            return Ok(Self::default());
         };
         let config: Self = serde_json::from_str(&text).map_err(|error| {
             AppError::new(
@@ -54,26 +61,37 @@ impl RuntimeConfig {
     }
 
     pub(crate) async fn set(config_dir: &Path, key: RuntimeConfigKey, value: &str) -> Result<Self> {
-        let mut config = Self::load(config_dir).await?;
-        match key {
-            RuntimeConfigKey::OutputDir => {
-                config.output_dir = Some(parse_path(value, "outputDir")?);
-            }
-            RuntimeConfigKey::Ffmpeg => {
-                config.ffmpeg = Some(parse_path(value, "ffmpeg")?);
-            }
-            RuntimeConfigKey::DouyinCli => {
-                config.douyin_cli = Some(parse_path(value, "douyinCli")?);
-            }
-            RuntimeConfigKey::Concurrency => {
-                config.concurrency = Some(parse_positive_usize(value, "concurrency")?);
-            }
-            RuntimeConfigKey::ChunkConcurrency => {
-                config.chunk_concurrency = Some(parse_positive_usize(value, "chunkConcurrency")?);
-            }
+        if config_dir.as_os_str().is_empty() {
+            return Err(missing_config_dir_error());
         }
-        config.write(config_dir).await?;
-        Ok(config)
+        private_fs::with_config_lock(config_dir, || async {
+            let mut config = Self::load(config_dir).await?;
+            match key {
+                RuntimeConfigKey::OutputDir => {
+                    config.output_dir = Some(parse_path(value, "outputDir")?);
+                }
+                RuntimeConfigKey::Ffmpeg => {
+                    config.ffmpeg = Some(parse_path(value, "ffmpeg")?);
+                }
+                RuntimeConfigKey::DouyinCli => {
+                    config.douyin_cli = Some(parse_path(value, "douyinCli")?);
+                }
+                RuntimeConfigKey::Concurrency => {
+                    config.concurrency =
+                        Some(parse_bounded_usize(value, "concurrency", MAX_CONCURRENCY)?);
+                }
+                RuntimeConfigKey::ChunkConcurrency => {
+                    config.chunk_concurrency = Some(parse_bounded_usize(
+                        value,
+                        "chunkConcurrency",
+                        MAX_CHUNK_CONCURRENCY,
+                    )?);
+                }
+            }
+            config.write(config_dir).await?;
+            Ok(config)
+        })
+        .await
     }
 
     async fn write(&self, config_dir: &Path) -> Result<()> {
@@ -91,10 +109,18 @@ impl RuntimeConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.concurrency == Some(0) || self.chunk_concurrency == Some(0) {
+        if self
+            .concurrency
+            .is_some_and(|value| value == 0 || value > MAX_CONCURRENCY)
+            || self
+                .chunk_concurrency
+                .is_some_and(|value| value == 0 || value > MAX_CHUNK_CONCURRENCY)
+        {
             return Err(AppError::new(
                 "config.invalid",
-                "configured concurrency values must be positive",
+                format!(
+                    "configured concurrency must be in 1..={MAX_CONCURRENCY} and chunkConcurrency in 1..={MAX_CHUNK_CONCURRENCY}"
+                ),
                 false,
             ));
         }
@@ -133,16 +159,16 @@ fn parse_path(value: &str, key: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(value))
 }
 
-fn parse_positive_usize(value: &str, key: &str) -> Result<usize> {
+fn parse_bounded_usize(value: &str, key: &str, maximum: usize) -> Result<usize> {
     value
         .trim()
         .parse::<usize>()
         .ok()
-        .filter(|value| *value > 0)
+        .filter(|value| *value > 0 && *value <= maximum)
         .ok_or_else(|| {
             AppError::new(
                 "config.invalid",
-                format!("{key} must be a positive integer"),
+                format!("{key} must be an integer between 1 and {maximum}"),
                 false,
             )
         })

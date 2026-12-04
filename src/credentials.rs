@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use url::Url;
@@ -12,6 +13,9 @@ use crate::{
     errors::{AppError, Result},
     private_fs,
 };
+
+const MAX_STORE_BYTES: usize = 1024 * 1024;
+const MAX_COOKIE_FILE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CredentialStore {
@@ -29,6 +33,13 @@ impl CredentialStore {
 
     pub(crate) fn config_dir(&self) -> &Path {
         &self.config_dir
+    }
+
+    fn require_config_dir(&self) -> Result<&Path> {
+        if self.config_dir.as_os_str().is_empty() {
+            return Err(missing_config_dir_error());
+        }
+        Ok(&self.config_dir)
     }
 
     pub(crate) async fn cookie_for_reference(&self, auth_ref: &str, url: &Url) -> Result<String> {
@@ -51,8 +62,22 @@ impl CredentialStore {
     }
 
     pub(crate) async fn cookie_header_for(&self, url: &Url) -> Result<Option<String>> {
-        if let Some(header) = self.explicit_cookie_header_for(url).await? {
-            return Ok(Some(header));
+        self.cookie_header_for_with_trusted_origin(url, None).await
+    }
+
+    pub(crate) async fn cookie_header_for_with_trusted_origin(
+        &self,
+        url: &Url,
+        trusted_origin: Option<&Url>,
+    ) -> Result<Option<String>> {
+        // Explicit --cookies overrides stored credentials without silent fallback.
+        if self.cookies_path.is_some() {
+            return self.explicit_cookie_header_for(url).await;
+        }
+        let allowed_origin = auth::validate_reference("bilibili:default", url).is_ok()
+            || trusted_origin.is_some_and(|origin| url.origin() == origin.origin());
+        if !allowed_origin {
+            return Ok(None);
         }
         self.load_stored_bilibili_cookie().await
     }
@@ -74,24 +99,32 @@ impl CredentialStore {
         sess_data: &str,
         cookie_header: Option<&str>,
     ) -> Result<()> {
-        let mut auth = self.load_auth_state().await?;
-        auth.bilibili = Some(BilibiliAuth {
-            sess_data: Some(sess_data.to_owned()),
-            cookie_header: cookie_header.map(str::to_owned),
-            updated_at: Some(
-                OffsetDateTime::now_utc()
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .expect("UTC timestamp is RFC3339 compatible"),
-            ),
-        });
-        self.write_auth_state(&auth).await
+        let config_dir = self.require_config_dir()?.to_path_buf();
+        private_fs::with_config_lock(&config_dir, || async {
+            let mut auth = self.load_auth_state().await?;
+            auth.bilibili = Some(BilibiliAuth {
+                sess_data: Some(sess_data.to_owned()),
+                cookie_header: cookie_header.map(str::to_owned),
+                updated_at: Some(
+                    OffsetDateTime::now_utc()
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .expect("UTC timestamp is RFC3339 compatible"),
+                ),
+            });
+            self.write_auth_state(&auth).await
+        })
+        .await
     }
 
     pub(crate) async fn clear_bilibili_auth(&self) -> Result<bool> {
-        let mut auth = self.load_auth_state().await?;
-        let cleared = auth.bilibili.take().is_some();
-        self.write_auth_state(&auth).await?;
-        Ok(cleared)
+        let config_dir = self.require_config_dir()?.to_path_buf();
+        private_fs::with_config_lock(&config_dir, || async {
+            let mut auth = self.load_auth_state().await?;
+            let cleared = auth.bilibili.take().is_some();
+            self.write_auth_state(&auth).await?;
+            Ok(cleared)
+        })
+        .await
     }
 
     async fn load_stored_bilibili_cookie(&self) -> Result<Option<String>> {
@@ -105,29 +138,44 @@ impl CredentialStore {
             .map(str::trim)
             .filter(|header| !header.is_empty())
         {
-            return Ok(Some(normalize_bilibili_cookie_header(header)));
+            let normalized = normalize_bilibili_cookie_header(header)?;
+            if !normalized.is_empty() {
+                return Ok(Some(normalized));
+            }
         }
-        Ok(bilibili
+        let Some(value) = bilibili
             .sess_data
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(|value| format!("SESSDATA={}", canonical_cookie_value(value))))
+        else {
+            return Ok(None);
+        };
+        let header = format!("SESSDATA={}", canonical_cookie_value(value));
+        validate_cookie_header_value(&header)?;
+        Ok(Some(header))
     }
 
     async fn load_auth_state(&self) -> Result<AuthState> {
-        let path = self.config_dir.join("auth.json");
-        let text = match tokio::fs::read_to_string(&path).await {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(AuthState::default());
-            }
-            Err(error) => return Err(AppError::filesystem("read credential store", &path, &error)),
+        let path = self.require_config_dir()?.join("auth.json");
+        let Some(text) = private_fs::read_private_file_to_string(
+            &path,
+            MAX_STORE_BYTES,
+            "read credential store",
+        )
+        .await?
+        else {
+            return Ok(AuthState::default());
         };
         serde_json::from_str(&text).map_err(|error| {
+            // Never interpolate raw serde_json::Error text, which may echo secret values.
             AppError::new(
                 "auth.store_invalid",
-                format!("invalid local credential store: {error}"),
+                format!(
+                    "invalid local credential store at line {}, column {}",
+                    error.line(),
+                    error.column()
+                ),
                 false,
             )
             .with_context("path", path.to_string_lossy().to_string())
@@ -135,11 +183,11 @@ impl CredentialStore {
     }
 
     async fn write_auth_state(&self, auth: &AuthState) -> Result<()> {
-        let path = self.config_dir.join("auth.json");
-        let mut bytes = serde_json::to_vec_pretty(auth).map_err(|error| {
+        let path = self.require_config_dir()?.join("auth.json");
+        let mut bytes = serde_json::to_vec_pretty(auth).map_err(|_| {
             AppError::new(
                 "auth.store_invalid",
-                format!("failed to serialize local credential store: {error}"),
+                "failed to serialize local credential store",
                 false,
             )
         })?;
@@ -154,18 +202,43 @@ pub(crate) struct BilibiliAuthStatus {
     pub updated_at: Option<String>,
 }
 
-pub(crate) fn default_config_dir() -> PathBuf {
+pub(crate) fn resolve_default_config_dir() -> Result<PathBuf> {
     if let Some(path) = env::var_os("EASYDL_CONFIG_DIR").filter(|path| !path.is_empty()) {
-        return PathBuf::from(path);
+        return Ok(PathBuf::from(path));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(path) = env::var_os("APPDATA").filter(|path| !path.is_empty()) {
+            return Ok(PathBuf::from(path).join("easydl"));
+        }
+        if let Some(path) = env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()) {
+            return Ok(PathBuf::from(path).join("easydl"));
+        }
+        if let Some(path) = env::var_os("USERPROFILE").filter(|path| !path.is_empty()) {
+            return Ok(PathBuf::from(path).join(".config").join("easydl"));
+        }
     }
     if let Some(path) = env::var_os("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
-        return PathBuf::from(path).join("easydl");
+        return Ok(PathBuf::from(path).join("easydl"));
     }
-    env::var_os("HOME")
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config/easydl")
+    if let Some(path) = env::var_os("HOME").filter(|path| !path.is_empty()) {
+        return Ok(PathBuf::from(path).join(".config").join("easydl"));
+    }
+    Err(missing_config_dir_error())
+}
+
+/// Returns the default config dir when available, or an empty [`PathBuf`] for
+/// [`Default`] structs that must fail closed on actual use.
+pub(crate) fn default_config_dir() -> PathBuf {
+    resolve_default_config_dir().unwrap_or_default()
+}
+
+pub(crate) fn missing_config_dir_error() -> AppError {
+    AppError::new(
+        "config.invalid",
+        "could not determine a private configuration directory; set EASYDL_CONFIG_DIR or HOME/APPDATA",
+        false,
+    )
 }
 
 pub(crate) async fn validate_cookie_file(path: &Path) -> Result<()> {
@@ -188,7 +261,9 @@ async fn load_cookie_file(path: &Path, url: &Url) -> Result<Option<String>> {
 
     let parsed = parse_netscape_cookies(&text, Some(url));
     if !parsed.pairs.is_empty() {
-        return Ok(Some(parsed.pairs.join("; ")));
+        let header = parsed.pairs.join("; ");
+        validate_cookie_header_value(&header)?;
+        return Ok(Some(header));
     }
     if parsed.recognized_format {
         return Ok(None);
@@ -197,17 +272,19 @@ async fn load_cookie_file(path: &Path, url: &Url) -> Result<Option<String>> {
 }
 
 async fn read_cookie_file_text(path: &Path) -> Result<String> {
-    tokio::fs::read_to_string(path).await.map_err(|error| {
-        if looks_like_raw_cookie_argument(path) {
-            AppError::new(
-                "cli.invalid_arguments",
-                "--cookies expects a path to a cookie file (raw Cookie header file or Netscape cookies.txt), not an inline Cookie string",
-                false,
-            )
-        } else {
-            AppError::filesystem("read cookies file", path, &error)
-        }
-    })
+    private_fs::read_bounded_text_file(path, MAX_COOKIE_FILE_BYTES, "read cookies file")
+        .await
+        .map_err(|error| {
+            if error.info.code == "filesystem.io" && looks_like_raw_cookie_argument(path) {
+                AppError::new(
+                    "cli.invalid_arguments",
+                    "--cookies expects a path to a cookie file (raw Cookie header file or Netscape cookies.txt), not an inline Cookie string",
+                    false,
+                )
+            } else {
+                error
+            }
+        })
 }
 
 fn invalid_cookies_file_error(path: &Path) -> AppError {
@@ -256,8 +333,9 @@ fn parse_netscape_cookies(text: &str, url: Option<&Url>) -> ParsedNetscapeCookie
             continue;
         }
         let domain = fields[0].strip_prefix("#HttpOnly_").unwrap_or(fields[0]);
-        let name = fields[5];
-        if domain.is_empty() || name.is_empty() {
+        let name = fields[5].trim();
+        let value = fields[6..].join("\t");
+        if domain.is_empty() || !is_valid_cookie_name(name) || !is_valid_cookie_value(&value) {
             invalid_non_comment_rows += 1;
             continue;
         }
@@ -269,11 +347,10 @@ fn parse_netscape_cookies(text: &str, url: Option<&Url>) -> ParsedNetscapeCookie
         let cookie_path = if fields[2].is_empty() { "/" } else { fields[2] };
         let secure = fields[3].eq_ignore_ascii_case("true");
         let expiry = fields[4].parse::<i64>().ok();
-        let value = fields[6..].join("\t");
         if (secure && !secure_request)
             || expiry.is_some_and(|expiry| expiry > 0 && expiry < now)
             || !domain_matches(host, domain, include_subdomains)
-            || !request_path.starts_with(cookie_path)
+            || !path_matches(request_path, cookie_path)
         {
             continue;
         }
@@ -289,15 +366,23 @@ fn parse_netscape_cookies(text: &str, url: Option<&Url>) -> ParsedNetscapeCookie
 fn looks_like_raw_cookie_argument(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     let trimmed = raw.trim();
-    let candidate = trimmed
-        .strip_prefix("Cookie:")
-        .or_else(|| trimmed.strip_prefix("cookie:"))
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    parse_raw_cookie_header(candidate).is_some()
+    if trimmed.contains('\n') || trimmed.contains('\r') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("cookie:") || lower.starts_with("set-cookie:") {
+        return true;
+    }
+    if trimmed.contains(';') && trimmed.contains('=') {
+        return true;
+    }
+    parse_raw_cookie_header(trimmed).is_some()
 }
 
 fn parse_raw_cookie_header(text: &str) -> Option<String> {
+    if text.contains('\0') {
+        return None;
+    }
     let lines = text
         .lines()
         .map(str::trim)
@@ -307,7 +392,7 @@ fn parse_raw_cookie_header(text: &str) -> Option<String> {
         return None;
     }
     let line = lines[0];
-    if line.starts_with('#') || line.contains('\t') {
+    if line.starts_with('#') || line.contains('\t') || line.contains('\r') {
         return None;
     }
     let pairs = line
@@ -319,15 +404,20 @@ fn parse_raw_cookie_header(text: &str) -> Option<String> {
         return None;
     }
     let valid = pairs.iter().all(|pair| {
-        let Some((name, _)) = pair.split_once('=') else {
+        let Some((name, value)) = pair.split_once('=') else {
             return false;
         };
-        is_valid_cookie_name(name.trim())
+        is_valid_cookie_name(name.trim()) && is_valid_cookie_value(value.trim())
     });
-    valid.then(|| pairs.join("; "))
+    if !valid {
+        return None;
+    }
+    let header = pairs.join("; ");
+    HeaderValue::from_str(&header).ok()?;
+    Some(header)
 }
 
-fn is_valid_cookie_name(name: &str) -> bool {
+pub(crate) fn is_valid_cookie_name(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().all(|byte| {
             byte.is_ascii_graphic()
@@ -353,23 +443,72 @@ fn is_valid_cookie_name(name: &str) -> bool {
         })
 }
 
-fn normalize_bilibili_cookie_header(header: &str) -> String {
-    header
+pub(crate) fn is_valid_cookie_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|byte| matches!(byte, 0x21..=0x7e) && !matches!(byte, b';' | b'\\' | b'"'))
+}
+
+fn validate_cookie_header_value(header: &str) -> Result<()> {
+    HeaderValue::from_str(header).map_err(|_| {
+        AppError::new(
+            "auth.cookies_invalid",
+            "cookie header contains invalid HTTP header characters",
+            false,
+        )
+    })?;
+    Ok(())
+}
+
+fn normalize_bilibili_cookie_header(header: &str) -> Result<String> {
+    let mut normalized = Vec::new();
+    for pair in header
         .split(';')
         .map(str::trim)
         .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let Some((name, value)) = pair.split_once('=') else {
-                return pair.to_owned();
-            };
-            if name == "SESSDATA" {
-                format!("{name}={}", canonical_cookie_value(value))
-            } else {
-                pair.to_owned()
+    {
+        let Some((name, value)) = pair.split_once('=') else {
+            return Err(AppError::new(
+                "auth.store_invalid",
+                "stored bilibili cookie header is malformed",
+                false,
+            ));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if !is_valid_cookie_name(name) {
+            return Err(AppError::new(
+                "auth.store_invalid",
+                "stored bilibili cookie name is invalid",
+                false,
+            ));
+        }
+        if name == "SESSDATA" {
+            let encoded = canonical_cookie_value(value);
+            if !is_valid_cookie_value(&encoded) {
+                return Err(AppError::new(
+                    "auth.store_invalid",
+                    "stored bilibili SESSDATA value is invalid",
+                    false,
+                ));
             }
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+            normalized.push(format!("{name}={encoded}"));
+        } else {
+            if !is_valid_cookie_value(value) {
+                return Err(AppError::new(
+                    "auth.store_invalid",
+                    "stored bilibili cookie value contains invalid characters",
+                    false,
+                ));
+            }
+            normalized.push(format!("{name}={value}"));
+        }
+    }
+    let joined = normalized.join("; ");
+    if !joined.is_empty() {
+        validate_cookie_header_value(&joined)?;
+    }
+    Ok(joined)
 }
 
 fn canonical_cookie_value(value: &str) -> String {
@@ -437,6 +576,17 @@ fn domain_matches(hostname: &str, domain: &str, include_subdomains: bool) -> boo
         && (host == normalized || (include_subdomains && host.ends_with(&format!(".{normalized}"))))
 }
 
+// RFC 6265 section 5.1.4 path matching.
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    if request_path == cookie_path {
+        return true;
+    }
+    if !request_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
 #[derive(Default, Deserialize, Serialize)]
 struct AuthState {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -458,7 +608,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        CredentialStore, canonical_cookie_value, parse_raw_cookie_header, validate_cookie_file,
+        CredentialStore, canonical_cookie_value, parse_raw_cookie_header, path_matches,
+        validate_cookie_file,
     };
     use tempfile::tempdir;
     use url::Url;
@@ -467,6 +618,16 @@ mod tests {
     fn canonicalizes_sessdata_without_double_encoding() {
         assert_eq!(canonical_cookie_value("sess%2Fdata"), "sess%2Fdata");
         assert_eq!(canonical_cookie_value("sess/data"), "sess%2Fdata");
+    }
+
+    #[test]
+    fn enforces_rfc6265_path_matching() {
+        assert!(path_matches("/app", "/app"));
+        assert!(path_matches("/app/settings", "/app"));
+        assert!(path_matches("/app/settings", "/app/"));
+        assert!(path_matches("/anything", "/"));
+        assert!(!path_matches("/app-public", "/app"));
+        assert!(!path_matches("/application", "/app"));
     }
 
     #[test]
@@ -481,6 +642,7 @@ mod tests {
         );
         assert_eq!(parse_raw_cookie_header("# Netscape\n"), None);
         assert_eq!(parse_raw_cookie_header("/tmp/foo=bar.txt"), None);
+        assert_eq!(parse_raw_cookie_header("SESSDATA=bad\x07ctrl"), None);
     }
 
     #[tokio::test]
@@ -488,15 +650,18 @@ mod tests {
         let config = tempdir().unwrap();
         let url = Url::parse("https://api.bilibili.com/x/web-interface/view").unwrap();
 
-        let inline = CredentialStore::new(
-            config.path().to_path_buf(),
-            Some(PathBuf::from("buvid3=secret-buvid; SESSDATA=secret-sess")),
-        );
-        let inline_error = inline.explicit_cookie_header_for(&url).await.unwrap_err();
-        assert_eq!(inline_error.info.code, "cli.invalid_arguments");
-        assert!(!inline_error.info.message.contains("secret-buvid"));
-        assert!(!inline_error.info.message.contains("secret-sess"));
-        assert!(inline_error.info.context.is_empty());
+        for raw in [
+            "buvid3=secret-buvid; SESSDATA=secret-sess",
+            "Set-Cookie: SESSDATA=secret-sess; Path=/; HttpOnly",
+            "SESSDATA=secret-sess\nbili_jct=secret-csrf",
+        ] {
+            let inline =
+                CredentialStore::new(config.path().to_path_buf(), Some(PathBuf::from(raw)));
+            let inline_error = inline.explicit_cookie_header_for(&url).await.unwrap_err();
+            assert_eq!(inline_error.info.code, "cli.invalid_arguments");
+            assert!(!inline_error.info.message.contains("secret-"));
+            assert!(inline_error.info.context.is_empty());
+        }
 
         let missing_path = config.path().join("does-not-exist.txt");
         let missing = CredentialStore::new(config.path().to_path_buf(), Some(missing_path.clone()));
@@ -523,7 +688,7 @@ mod tests {
         let netscape_path = config.path().join("netscape-cookies.txt");
         tokio::fs::write(
             &netscape_path,
-            "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\t123\n",
+            "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/app\tTRUE\t0\tsid\t123\n",
         )
         .await
         .unwrap();
@@ -535,11 +700,85 @@ mod tests {
         );
         assert_eq!(
             netscape
-                .explicit_cookie_header_for(&Url::parse("https://www.example.com/").unwrap())
+                .explicit_cookie_header_for(&Url::parse("https://www.example.com/app/x").unwrap())
                 .await
                 .unwrap(),
             Some("sid=123".to_owned())
         );
+        assert_eq!(
+            netscape
+                .explicit_cookie_header_for(
+                    &Url::parse("https://www.example.com/app-public").unwrap()
+                )
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn never_sends_stored_bilibili_cookie_over_http_or_when_explicit_cookies_set() {
+        let config = tempdir().unwrap();
+        tokio::fs::write(
+            config.path().join("auth.json"),
+            r#"{"bilibili":{"sessData":"sess/data"}}"#,
+        )
+        .await
+        .unwrap();
+
+        let store = CredentialStore::new(config.path().to_path_buf(), None);
+        assert_eq!(
+            store
+                .cookie_header_for(&Url::parse("http://www.bilibili.com/list/123").unwrap())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .cookie_header_for(&Url::parse("https://www.bilibili.com:8443/list/123").unwrap())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .cookie_header_for(&Url::parse("https://www.bilibili.com/list/123").unwrap())
+                .await
+                .unwrap(),
+            Some("SESSDATA=sess%2Fdata".to_owned())
+        );
+
+        let empty_netscape = config.path().join("other.txt");
+        tokio::fs::write(
+            &empty_netscape,
+            "# Netscape HTTP Cookie File\n.example.com\tTRUE\t/\tTRUE\t0\tsid\t123\n",
+        )
+        .await
+        .unwrap();
+        let overriding = CredentialStore::new(config.path().to_path_buf(), Some(empty_netscape));
+        assert_eq!(
+            overriding
+                .cookie_header_for(&Url::parse("https://www.bilibili.com/list/123").unwrap())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_leak_secret_values_on_corrupted_auth_json() {
+        let config = tempdir().unwrap();
+        tokio::fs::write(
+            config.path().join("auth.json"),
+            r#"{"bilibili":"SESSDATA=top-secret-value"}"#,
+        )
+        .await
+        .unwrap();
+        let store = CredentialStore::new(config.path().to_path_buf(), None);
+        let error = store.bilibili_status().await.unwrap_err();
+        assert_eq!(error.info.code, "auth.store_invalid");
+        assert!(!error.info.message.contains("top-secret-value"));
     }
 
     #[tokio::test]

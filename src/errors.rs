@@ -58,7 +58,9 @@ impl AppError {
             403 => ("http.forbidden", false),
             404 => ("http.not_found", false),
             408 => ("http.timeout", true),
+            410 => ("http.gone", false),
             429 => ("http.rate_limited", true),
+            501 | 505 => ("http.status", false),
             500..=599 => ("http.server_error", true),
             _ => ("http.status", false),
         };
@@ -67,6 +69,13 @@ impl AppError {
     }
 
     pub fn http_request(error: &reqwest::Error) -> Self {
+        if error.is_builder() {
+            return Self::new(
+                "http.invalid_request",
+                "invalid HTTP request configuration",
+                false,
+            );
+        }
         if error.is_timeout() {
             return Self::new("http.timeout", "HTTP request timed out", true);
         }
