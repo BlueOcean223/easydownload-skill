@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-05
+
+### Changed
+- **暂时停用依赖 `douyin-open-cli` 的抖音评论区原图与授权 CLI 参数（代码保留待观察）**：
+  - 由于抖音官方 `douyin-open-cli` 在 `v1.0.12` 版本中移除了 `comment list`、`comment reply-list`、`video get`、`user profile` 等核心命令并大幅收紧默认授权范围，CLI 层暂时不再对外提供全局 `--douyin-cli`、`inspect/plan/download` 评论参数（`--comments`、`--comment-mode`、`--author-only`、`--max-comment-pages`、`--max-reply-threads`）、`execute --douyin-auth`、`--config-key douyin-cli` 及 `--no-dedupe`（通用 `--dedupe` 保留）。
+  - 底层 `src/douyin_cli.rs`、`DouyinResolver::resolve_comments`、`runtime_config` 既有字段兼容及 CLI 辅助实现均暂予保留并补充中文注释，待官方后续恢复后再行评估重新开放。
+  - 抖音普通视频与图集解析下载不受影响；同步更新 `README.md`、`SKILL.md` 与 CLI 回归测试。
+- **CI 与发布工作流改进**：在 `.gitattributes` 中固定 `tests/fixtures/` 为 LF 行尾以修复 Windows 契约校验，并在 GitHub Release 自动附加对应版本的 `CHANGELOG.md` 发布说明。
+
 ## [0.2.2] - 2026-12-04
 
 ### Added
@@ -55,7 +64,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - 首个基于 Bun 的多平台媒体下载 CLI 与技能发布，支持小红书、抖音与 B 站基础解析下载。
 
-[Unreleased]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/BlueOcean223/easydownload-skill/compare/v0.1.0...v0.2.0
