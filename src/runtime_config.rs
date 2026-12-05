@@ -19,6 +19,8 @@ pub(crate) struct RuntimeConfig {
     pub output_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ffmpeg: Option<PathBuf>,
+    // 临时短路说明（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，
+    // CLI 不再暴露 douyin-cli 配置键；字段暂予保留以兼容既有 config.json 并便于后续恢复。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub douyin_cli: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -31,6 +33,8 @@ pub(crate) struct RuntimeConfig {
 pub(crate) enum RuntimeConfigKey {
     OutputDir,
     Ffmpeg,
+    // 临时短路说明（有待观察）：抖音官方 douyin-open-cli 暂时移除了核心业务命令，CLI 入口已隐藏该配置键。
+    #[allow(dead_code)]
     DouyinCli,
     Concurrency,
     ChunkConcurrency,

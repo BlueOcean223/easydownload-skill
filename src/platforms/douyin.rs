@@ -170,6 +170,9 @@ impl DouyinResolver {
         self.fetch_media(&aweme_id).await
     }
 
+    // 临时短路说明（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了 comment list /
+    // comment reply-list / video get 等评论区与作品详情命令，CLI 层已暂停暴露 --comments 入口，
+    // 此处解析实现暂予保留以便后续观察官方是否恢复。
     pub async fn resolve_comments(
         &self,
         input: &str,

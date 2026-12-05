@@ -15,7 +15,7 @@ Rust v0.2 已是本项目唯一实现，提供 macOS、Linux（静态 musl）和
 - 自动识别分享文本、短链、完整链接和平台 ID。
 - 快手视频、单图、横版/竖版图集。
 - 小红书视频、图集和 Live Photo sidecar。
-- 抖音视频、图文、评论区无水印原图（依赖 `douyin-open-cli`，支持楼中楼与 SHA-256 去重）、临时 ttwid retry、web detail fallback 和受控清晰度探测。
+- 抖音视频、图文、临时 ttwid retry、web detail fallback 和受控清晰度探测（原依赖 `douyin-open-cli` 的评论区原图抓取因上游暂移评论命令已临时关闭，代码保留待观察）。
 - B站普通视频、多P、番剧、合集、series/list、Cheese 课程、字幕和工房 ZIP。
 - DASH video/audio 下载及 ffmpeg 无转码合并。
 - file、archive、mux 三类 Plan v2 task。
@@ -73,7 +73,6 @@ cat plan.json | easydl execute - --json-progress
 easydl download '<链接>' --json-progress
 easydl download '<链接>' --quality 1080p --output-dir ./downloads --json
 easydl download '<图集链接>' --images 1-5 --album-output directory --json
-easydl download '<抖音链接>' --comments --author-only --album-output directory --json-progress
 easydl download '<B站合集链接>' --all-parts --ffmpeg /path/to/ffmpeg --json-progress
 ```
 
@@ -107,20 +106,6 @@ easydl execute --bilibili-auth logout --json
 
 poll/wait 输出只包含状态和已保存 Cookie 的名称，不回显 SESSDATA 或 Cookie 值。登录成功后 credential 写入本地 `auth.json`，Plan 中只出现 `bilibili:default` 引用。
 
-## 抖音开放 CLI 扫码登录（评论区原图）
-
-使用 `inspect/plan/download --comments` 时依赖本机 `douyin-open-cli`，同样通过 `execute` 管理登录态：
-
-```bash
-easydl execute --douyin-auth status --json
-easydl execute --douyin-auth create --json
-easydl execute --douyin-auth poll --json
-easydl execute --douyin-auth wait --json
-easydl execute --douyin-auth logout --json
-```
-
-可通过全局 `--douyin-cli PATH`、`EASYDL_DOUYIN_CLI` 或 `execute --config set --config-key douyin-cli --config-value <PATH>` 指定可执行文件路径。
-
 ## 配置
 
 执行配置优先级：
@@ -133,7 +118,6 @@ CLI > environment > config.json > defaults
 
 - `output-dir`
 - `ffmpeg`
-- `douyin-cli`
 - `concurrency`
 - `chunk-concurrency`
 
@@ -148,7 +132,6 @@ easydl execute --config get --json
 
 - `EASYDL_OUTPUT_DIR`
 - `EASYDL_FFMPEG`
-- `EASYDL_DOUYIN_CLI`
 - `EASYDL_CONCURRENCY`
 - `EASYDL_CHUNK_CONCURRENCY`
 - `EASYDL_PROXY`

@@ -40,14 +40,8 @@ pub struct Cli {
         help = "Path to a raw Cookie header file or Netscape cookies.txt"
     )]
     pub cookies: Option<PathBuf>,
-    #[arg(
-        long,
-        global = true,
-        value_name = "PATH",
-        help = "Path to the douyin-open-cli executable for Douyin comment images"
-    )]
-    pub douyin_cli: Option<PathBuf>,
-
+    // 临时短路说明（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了 comment / video get /
+    // user profile 等核心命令与权限，CLI 暂时不再提供 --douyin-cli 全局参数；相关底层代码保留。
     #[command(subcommand)]
     pub command: Command,
 }
@@ -64,6 +58,10 @@ pub enum Command {
     Download(DownloadArgs),
 }
 
+// 临时短路说明（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了 comment list /
+// comment reply-list / video get 等命令，以下评论图参数结构暂未挂载到 inspect / plan / download 命令，
+// 代码暂时保留待观察。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum CommentModeArg {
     Top,
@@ -81,6 +79,7 @@ impl From<CommentModeArg> for CommentScanMode {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Args, Default, Clone)]
 pub struct CommentArgs {
     #[arg(
@@ -119,6 +118,7 @@ pub struct CommentArgs {
     pub max_reply_threads: Option<u32>,
 }
 
+#[allow(dead_code)]
 impl CommentArgs {
     fn to_scan_options(&self) -> CommentScanOptions {
         let defaults = CommentScanOptions::default();
@@ -139,8 +139,7 @@ impl CommentArgs {
 pub struct InspectArgs {
     #[arg(value_name = "INPUT")]
     pub input: String,
-    #[command(flatten)]
-    pub comment: CommentArgs,
+    // 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论命令，暂停暴露 CommentArgs (--comments 等)。
     #[arg(long, help = "Print Inspect v2 JSON")]
     pub json: bool,
 }
@@ -161,8 +160,7 @@ pub struct PlanArgs {
     pub album_output: AlbumOutputArg,
     #[arg(long, value_name = "RELATIVE_PATH")]
     pub output: Option<String>,
-    #[command(flatten)]
-    pub comment: CommentArgs,
+    // 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论命令，暂停暴露 CommentArgs (--comments 等)。
 }
 
 #[derive(Debug, Args)]
@@ -170,8 +168,8 @@ pub struct ExecuteArgs {
     #[arg(
         value_name = "PLAN",
         help = "Plan JSON path, or - for stdin",
-        required_unless_present_any = ["bilibili_auth", "douyin_auth", "runtime_config"],
-        conflicts_with_all = ["bilibili_auth", "douyin_auth", "runtime_config"]
+        required_unless_present_any = ["bilibili_auth", "runtime_config"],
+        conflicts_with_all = ["bilibili_auth", "runtime_config"]
     )]
     pub plan: Option<String>,
     #[arg(
@@ -179,17 +177,11 @@ pub struct ExecuteArgs {
         value_name = "ACTION",
         value_enum,
         help = "Bilibili credential action: create, poll, wait, status, or logout",
-        conflicts_with_all = ["douyin_auth", "runtime_config"]
+        conflicts_with_all = ["runtime_config"]
     )]
     pub bilibili_auth: Option<BilibiliAuthActionArg>,
-    #[arg(
-        long,
-        value_name = "ACTION",
-        value_enum,
-        help = "Douyin CLI credential action: create, poll, wait, status, or logout",
-        conflicts_with_all = ["bilibili_auth", "runtime_config"]
-    )]
-    pub douyin_auth: Option<BilibiliAuthActionArg>,
+    // 临时短路说明（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，
+    // CLI 暂时不再提供 --douyin-auth 子命令；底层 run_douyin_auth 实现暂予保留。
     #[arg(
         long,
         value_name = "ID",
@@ -214,7 +206,7 @@ pub struct ExecuteArgs {
         value_name = "ACTION",
         value_enum,
         help = "Runtime config action: get or set",
-        conflicts_with_all = ["bilibili_auth", "douyin_auth"]
+        conflicts_with_all = ["bilibili_auth"]
     )]
     pub runtime_config: Option<RuntimeConfigActionArg>,
     #[arg(
@@ -255,7 +247,7 @@ pub enum RuntimeConfigActionArg {
 pub enum RuntimeConfigKeyArg {
     OutputDir,
     Ffmpeg,
-    DouyinCli,
+    // 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论等核心命令，暂停暴露 douyin-cli 配置键。
     Concurrency,
     ChunkConcurrency,
 }
@@ -265,7 +257,6 @@ impl From<RuntimeConfigKeyArg> for crate::runtime_config::RuntimeConfigKey {
         match value {
             RuntimeConfigKeyArg::OutputDir => Self::OutputDir,
             RuntimeConfigKeyArg::Ffmpeg => Self::Ffmpeg,
-            RuntimeConfigKeyArg::DouyinCli => Self::DouyinCli,
             RuntimeConfigKeyArg::Concurrency => Self::Concurrency,
             RuntimeConfigKeyArg::ChunkConcurrency => Self::ChunkConcurrency,
         }
@@ -288,8 +279,7 @@ pub struct DownloadArgs {
     pub album_output: AlbumOutputArg,
     #[arg(long, value_name = "RELATIVE_PATH")]
     pub output: Option<String>,
-    #[command(flatten)]
-    pub comment: CommentArgs,
+    // 临时短路说明（有待观察）：douyin-open-cli 暂时移除了评论命令，暂停暴露 CommentArgs (--comments 等)。
     #[command(flatten)]
     pub execution: ExecutionArgs,
 }
@@ -339,18 +329,10 @@ pub struct ExecutionArgs {
     pub multipart_threshold: Option<u64>,
     #[arg(long, value_name = "BYTES", help = "Multipart chunk size")]
     pub chunk_size: Option<u64>,
-    #[arg(
-        long,
-        conflicts_with = "no_dedupe",
-        help = "Skip byte-identical downloaded files/entries by SHA-256"
-    )]
+    #[arg(long, help = "Skip byte-identical downloaded files/entries by SHA-256")]
     pub dedupe: bool,
-    #[arg(
-        long,
-        conflicts_with = "dedupe",
-        help = "Disable default SHA-256 deduplication for comment image downloads"
-    )]
-    pub no_dedupe: bool,
+    // 临时短路说明（有待观察）：--no-dedupe 仅用于关闭 download --comments 的默认去重，
+    // 因 douyin-open-cli 暂时移除了评论命令而一并暂停暴露。
     #[arg(
         long,
         conflicts_with = "json_progress",
@@ -376,7 +358,6 @@ impl ExecutionArgs {
             || self.multipart_threshold.is_some()
             || self.chunk_size.is_some()
             || self.dedupe
-            || self.no_dedupe
     }
 }
 
@@ -403,18 +384,9 @@ pub async fn entry() -> ExitCode {
 pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
     let proxy = runtime_proxy(cli.proxy);
     let cookies_path = cli.cookies;
-    let douyin_cli_arg = cli.douyin_cli;
     match cli.command {
         Command::Inspect(args) => {
-            let media = resolve_input(
-                &args.input,
-                &args.comment,
-                douyin_cli_arg.as_deref(),
-                proxy,
-                cookies_path,
-                &context,
-            )
-            .await?;
+            let media = resolve_input(&args.input, proxy, cookies_path, &context).await?;
             let inspect = media.inspect();
             if args.json {
                 write_pretty_json(io::stdout().lock(), &inspect)?;
@@ -449,15 +421,7 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
         }
         Command::Plan(args) => {
             let images = parse_image_selection(args.images.as_deref())?;
-            let media = resolve_input(
-                &args.input,
-                &args.comment,
-                douyin_cli_arg.as_deref(),
-                proxy,
-                cookies_path,
-                &context,
-            )
-            .await?;
+            let media = resolve_input(&args.input, proxy, cookies_path, &context).await?;
             let plan = media
                 .create_plan(&PlanSelection {
                     quality: Some(args.quality),
@@ -474,8 +438,6 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
         Command::Execute(args) => {
             if let Some(action) = args.bilibili_auth {
                 run_bilibili_auth(action, args, proxy, &context).await
-            } else if let Some(action) = args.douyin_auth {
-                run_douyin_auth(action, args, douyin_cli_arg.as_deref(), proxy, &context).await
             } else if let Some(action) = args.runtime_config {
                 run_runtime_config(action, args, &context).await
             } else {
@@ -500,17 +462,10 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
         }
         Command::Download(args) => {
             let images = parse_image_selection(args.images.as_deref())?;
-            let default_dedupe = args.comment.comments && !args.execution.no_dedupe;
-            let dedupe = args.execution.dedupe || default_dedupe;
-            let media = resolve_input(
-                &args.input,
-                &args.comment,
-                douyin_cli_arg.as_deref(),
-                proxy.clone(),
-                cookies_path.clone(),
-                &context,
-            )
-            .await?;
+            // 临时短路说明：--comments 暂停暴露，仅遵循显式 --dedupe。
+            let dedupe = args.execution.dedupe;
+            let media =
+                resolve_input(&args.input, proxy.clone(), cookies_path.clone(), &context).await?;
             let plan = media
                 .create_plan(&PlanSelection {
                     quality: Some(args.quality),
@@ -528,8 +483,6 @@ pub async fn run(cli: Cli, context: AppContext) -> Result<bool> {
 
 async fn resolve_input(
     input: &str,
-    comment: &CommentArgs,
-    douyin_cli_arg: Option<&std::path::Path>,
     proxy: Option<String>,
     cookies_path: Option<PathBuf>,
     context: &AppContext,
@@ -542,23 +495,8 @@ async fn resolve_input(
         proxy: proxy.clone(),
         timeout: Duration::from_secs(30),
         cookies_path,
-        config_dir: config_dir.clone(),
+        config_dir,
     };
-    if comment.comments {
-        if !douyin::matches(input) {
-            return Err(AppError::new(
-                "platform.unsupported",
-                "comment image extraction is only supported for Douyin inputs",
-                false,
-            ));
-        }
-        let configured_cli = resolve_douyin_cli_path(douyin_cli_arg, &config_dir).await?;
-        let scan_options = comment.to_scan_options();
-        let media = DouyinResolver::new(options)?
-            .resolve_comments(input, configured_cli.as_deref(), &scan_options)
-            .await?;
-        return Ok(ResolvedMedia::Douyin(media));
-    }
     if let Some(api_url) = context.kuaishou_api_url.as_deref() {
         let trimmed = input.trim();
         let matched_other_url = crate::platforms::xiaohongshu::matches_url(input)
@@ -581,6 +519,30 @@ async fn resolve_input(
     crate::platforms::resolve(input, options).await
 }
 
+// 临时短路说明（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了 comment list /
+// comment reply-list / video get 等命令，此处保留原评论图解析入口代码以便后续恢复。
+#[allow(dead_code)]
+async fn resolve_douyin_comment_input(
+    input: &str,
+    comment: &CommentArgs,
+    douyin_cli_arg: Option<&std::path::Path>,
+    options: ResolveOptions,
+) -> Result<ResolvedMedia> {
+    if !douyin::matches(input) {
+        return Err(AppError::new(
+            "platform.unsupported",
+            "comment image extraction is only supported for Douyin inputs",
+            false,
+        ));
+    }
+    let configured_cli = resolve_douyin_cli_path(douyin_cli_arg, &options.config_dir).await?;
+    let scan_options = comment.to_scan_options();
+    let media = DouyinResolver::new(options)?
+        .resolve_comments(input, configured_cli.as_deref(), &scan_options)
+        .await?;
+    Ok(ResolvedMedia::Douyin(media))
+}
+
 fn resolve_context_config_dir(context: &AppContext) -> Result<PathBuf> {
     match context.config_dir.as_ref() {
         Some(dir) if !dir.as_os_str().is_empty() => Ok(dir.clone()),
@@ -589,6 +551,8 @@ fn resolve_context_config_dir(context: &AppContext) -> Result<PathBuf> {
     }
 }
 
+// 临时短路说明（有待观察）：保留 douyin-open-cli 路径解析逻辑，待官方恢复相关命令后再重新接入。
+#[allow(dead_code)]
 async fn resolve_douyin_cli_path(
     cli_arg: Option<&std::path::Path>,
     config_dir: &std::path::Path,
@@ -855,6 +819,9 @@ fn validate_bilibili_auth_args(action: BilibiliAuthActionArg, args: &ExecuteArgs
     Ok(())
 }
 
+// 临时短路说明（有待观察）：抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，
+// CLI 暂停暴露 --douyin-auth 入口；以下授权处理逻辑暂予保留。
+#[allow(dead_code)]
 async fn run_douyin_auth(
     action: BilibiliAuthActionArg,
     args: ExecuteArgs,
@@ -937,6 +904,7 @@ async fn run_douyin_auth(
     Ok(true)
 }
 
+#[allow(dead_code)]
 fn validate_douyin_auth_args(action: BilibiliAuthActionArg, args: &ExecuteArgs) -> Result<()> {
     if action != BilibiliAuthActionArg::Wait
         && (args.auth_interval_ms.is_some() || args.auth_timeout_seconds.is_some())

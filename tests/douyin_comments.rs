@@ -153,6 +153,85 @@ async fn deduplicates_archive_and_directory_files_by_sha256() {
 }
 
 #[test]
+fn short_circuits_douyin_cli_and_comment_flags_while_upstream_is_removed() {
+    // 抖音官方 douyin-open-cli（v1.0.12）暂时移除了 comment / video get / user profile 等命令，
+    // 验证 CLI 已不再对外暴露相关命令与参数。
+    let root_help = Command::new(env!("CARGO_BIN_EXE_easydl"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(root_help.status.success());
+    let root_text = String::from_utf8(root_help.stdout).unwrap();
+    assert!(!root_text.contains("--douyin-cli"));
+
+    for subcmd in ["inspect", "plan", "download"] {
+        let help = Command::new(env!("CARGO_BIN_EXE_easydl"))
+            .args([subcmd, "--help"])
+            .output()
+            .unwrap();
+        assert!(help.status.success());
+        let text = String::from_utf8(help.stdout).unwrap();
+        for hidden_flag in [
+            "--comments",
+            "--comment-mode",
+            "--author-only",
+            "--max-comment-pages",
+            "--max-reply-threads",
+            "--douyin-cli",
+            "--no-dedupe",
+        ] {
+            assert!(
+                !text.contains(hidden_flag),
+                "{subcmd} --help should not expose {hidden_flag}"
+            );
+        }
+    }
+
+    let exec_help = Command::new(env!("CARGO_BIN_EXE_easydl"))
+        .args(["execute", "--help"])
+        .output()
+        .unwrap();
+    assert!(exec_help.status.success());
+    let exec_text = String::from_utf8(exec_help.stdout).unwrap();
+    assert!(!exec_text.contains("--douyin-auth"));
+    assert!(!exec_text.contains("--douyin-cli"));
+    assert!(!exec_text.contains("douyin-cli"));
+
+    for rejected_args in [
+        vec!["inspect", "7706837708078108415", "--comments", "--json"],
+        vec!["plan", "7706837708078108415", "--comments"],
+        vec!["download", "7706837708078108415", "--comments", "--json"],
+        vec!["execute", "--douyin-auth", "status", "--json"],
+        vec![
+            "--douyin-cli",
+            "/tmp/douyin-open-cli",
+            "inspect",
+            "7706837708078108415",
+        ],
+        vec![
+            "execute",
+            "--config",
+            "set",
+            "--config-key",
+            "douyin-cli",
+            "--config-value",
+            "/tmp/douyin-open-cli",
+            "--json",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_easydl"))
+            .args(&rejected_args)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "expected CLI to reject short-circuited args: {rejected_args:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，CLI 入口已临时短路，有待观察"]
 fn rejects_comments_on_non_douyin_input_and_invalid_douyin_auth_args() {
     let non_douyin = Command::new(env!("CARGO_BIN_EXE_easydl"))
         .args(["inspect", "BV1xx411c7mD", "--comments", "--json"])
@@ -195,6 +274,7 @@ fn rejects_comments_on_non_douyin_input_and_invalid_douyin_auth_args() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，CLI 入口已临时短路，有待观察"]
 async fn inspects_plans_and_downloads_douyin_comment_images_with_replies_and_dedupe() {
     let server = ImageServer::start().await;
     let temp = tempdir().unwrap();
@@ -338,6 +418,7 @@ async fn inspects_plans_and_downloads_douyin_comment_images_with_replies_and_ded
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，CLI 入口已临时短路，有待观察"]
 async fn reports_login_required_on_inspect_and_fails_on_plan() {
     let temp = tempdir().unwrap();
     let config_dir = temp.path().join("cfg");
@@ -379,6 +460,7 @@ async fn reports_login_required_on_inspect_and_fails_on_plan() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "抖音官方 douyin-open-cli（v1.0.12）暂时移除了评论与用户资料等命令，CLI 入口已临时短路，有待观察"]
 async fn exposes_douyin_auth_create_poll_status_logout_and_config_key() {
     let temp = tempdir().unwrap();
     let config_dir = temp.path().join("cfg");

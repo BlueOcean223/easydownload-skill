@@ -1,3 +1,9 @@
+//! 抖音开放平台 CLI (`douyin-open-cli`) 集成封装。
+//!
+//! 临时短路说明（有待观察）：抖音官方 `douyin-open-cli` 更新至 v1.0.12 后移除了
+//! `comment list`、`comment reply-list`、`video get`、`user profile` 等核心命令并大幅收紧授权范围，
+//! 当前 CLI 入口已暂时隐藏相关命令与参数；底层适配与解析代码暂予保留，待官方后续动态明确后再决定恢复或清理。
+
 use std::{
     collections::{BTreeMap, HashSet},
     env, io,
